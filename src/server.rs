@@ -871,19 +871,14 @@ async fn viewer_patch_comment(
     let patch = parse_comment_body(value)?;
     Ok(Json(patch_comment(&mut s, &p, number, patch)?.json()))
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EmptyCommentRequest {}
 async fn delete_viewer_comment(
     State(state): State<Shared>,
     Path((p, number)): Path<(String, u64)>,
     h: HeaderMap,
-    Json(value): Json<Value>,
 ) -> ApiResult {
     same_origin_request(&h)?;
     let s = state.lock().unwrap();
     view_project(&s, &h, &p, true)?;
-    let _: EmptyCommentRequest = parse_comment_body(value)?;
     let deleted =
         s.db.execute(
             "DELETE FROM comments WHERE project=?1 AND number=?2",

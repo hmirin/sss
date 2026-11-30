@@ -143,7 +143,7 @@ def exercise_comments(binary):
             status, updated, _ = request(f'/s/{project}/_sss/comments/1', 'PATCH', {'body': 'Updated from viewer'}, headers={'Sec-Fetch-Site': 'same-origin'})
             assert status == 200 and updated['body'] == 'Updated from viewer' and updated['status'] == 'open'
             assert request(f'/s/{project}/_sss/comments', 'GET')[1]['comments'][0]['number'] == 1
-            status, deleted, _ = request(f'/s/{project}/_sss/comments/1', 'DELETE', {}, headers={'Sec-Fetch-Site': 'same-origin'})
+            status, deleted, _ = request(f'/s/{project}/_sss/comments/1', 'DELETE', headers={'Sec-Fetch-Site': 'same-origin'})
             assert status == 200 and deleted == {'deleted': True, 'number': 1}
             status, second, _ = request(f'/s/{project}/_sss/comments', 'POST', sample_comment())
             assert status == 201 and second['number'] == 2
