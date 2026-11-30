@@ -3,7 +3,7 @@ mod client;
 mod expiry;
 mod server;
 mod update;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -96,6 +96,14 @@ pub enum Command {
     Delete { files: Vec<String> },
     /// Change project name, authentication, expiration, or storage limit (shared authentication).
     Config(ProjectArgs),
+    /// List, resolve, or reopen page comments.
+    #[command(args_conflicts_with_subcommands = true)]
+    Comments {
+        #[command(subcommand)]
+        action: Option<CommentAction>,
+        #[arg(long, value_enum)]
+        status: Option<CommentFilter>,
+    },
     /// List retained versions.
     Versions,
     /// Select a retained version as current.
@@ -107,6 +115,42 @@ pub enum Command {
         #[arg(long)]
         check: bool,
     },
+}
+#[derive(Subcommand)]
+pub enum CommentAction {
+    /// Resolve a comment after publishing its fix.
+    Resolve {
+        number: u64,
+        #[arg(long)]
+        fixed_in: Option<u64>,
+    },
+    /// Reopen a comment.
+    Reopen { number: u64 },
+}
+#[derive(Clone, Copy, ValueEnum)]
+pub enum CommentFilter {
+    Open,
+    Resolved,
+    All,
+}
+impl CommentFilter {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Resolved => "resolved",
+            Self::All => "all",
+        }
+    }
+}
+#[derive(Clone, Copy, ValueEnum)]
+pub enum CommentSetting {
+    On,
+    Off,
+}
+impl CommentSetting {
+    pub fn enabled(self) -> bool {
+        matches!(self, Self::On)
+    }
 }
 #[derive(Args)]
 pub struct ProjectArgs {
@@ -121,6 +165,8 @@ pub struct ProjectArgs {
     /// Maximum charged storage for this project.
     #[arg(long)]
     pub max_storage: Option<String>,
+    #[arg(long, value_enum)]
+    pub comments: Option<CommentSetting>,
     #[arg(long)]
     pub config: Option<PathBuf>,
     #[arg(long = "basic_auth_view")]
@@ -211,4 +257,5 @@ pub fn valid_path(p: &str) -> bool {
                 && !x.ends_with(".key")
         })
         && p.split('/').next() != Some("versions")
+        && p.split('/').next() != Some("_sss")
 }

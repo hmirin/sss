@@ -392,6 +392,8 @@ if __name__ == '__main__':
     exercise_default_view(BINARY)
     from features import exercise_features
     exercise_features(BINARY)
+    from comments import exercise_comments
+    exercise_comments(BINARY)
     skill = subprocess.check_output([BINARY, '--skill'], text=True)
     assert skill.startswith('---\nname: sss\n')
     assert 'SSS_API_KEY' not in skill

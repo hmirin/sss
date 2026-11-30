@@ -7,6 +7,7 @@ View artifacts created by Codex, Claude, or other agents from any computer or mo
 
 - One binary: both the server and CLI.
 - Versions: every update creates a new numbered version. Roll back to any previous version.
+- Page comments: mark elements on published pages and track fixes through the CLI.
 - Authentication: optional Basic authentication for administration, viewing, and editing.
 
 ## Quick Start
@@ -401,7 +402,7 @@ Give the output to your agent, or save it as `SKILL.md` in your agent's skill di
 
 By default, `sss serve` creates `~/.sss` and stores its configuration, project metadata, and version files there. Use `--data-dir` or `SSS_DATA_DIR` to choose another location. Back up the entire data directory to preserve projects and their versions.
 
-SQLite stores use format 4. First startup atomically upgrades format 2 or 3, preserves existing settings, versions, deadlines, files, and storage limits, and assigns the historical `delete` policy to existing projects. Format 2 stores also gain the storage-limit field. Older binaries refuse format 4 before cleanup. Keep a stopped-server backup if a downgrade may be needed.
+SQLite stores use format 5. First startup atomically upgrades formats 2–4, preserves existing settings, versions, deadlines, files, and storage limits, and leaves comments disabled for existing projects. Formats 2 and 3 receive the historical `delete` policy; format 2 also gains its storage-limit field. Older binaries refuse format 5 before cleanup. Keep a stopped-server backup if a downgrade may be needed.
 
 Retained storage quotas default to 10 GiB across the server and 500 MiB per project. Use `sss serve --max-total-storage 10GiB` for the server limit and `sss config --project ID --max-storage 500MiB` for a project's limit. When a publish would exceed either limit, it is rejected without deleting old versions. Quota accounting includes reserves for versions, directories, and files so empty snapshots consume quota. See [CLI storage limits](docs/CLI.md#publish) for details.
 
