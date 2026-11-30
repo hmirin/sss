@@ -11,7 +11,19 @@
 
   const LIMITS = { selector: 1000, text: 500, html: 2000, selected: 1000, body: 4000 };
   const squash = (s) => (s || "").replace(/\s+/g, " ").trim();
-  const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
+  function clip(text, limit) {
+    if (text.length <= limit) return text;
+    let count = 0;
+    let end = 0;
+    for (const character of text) {
+      count += 1;
+      if (count === limit && end + character.length < text.length) {
+        return text.slice(0, end) + "…";
+      }
+      end += character.length;
+    }
+    return text;
+  }
   const textOf = (el) => clip(squash(el.textContent), LIMITS.text);
 
   const CSS_TEXT = `

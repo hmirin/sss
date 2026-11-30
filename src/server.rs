@@ -1649,21 +1649,8 @@ fn inject_comment_script(mut html: Vec<u8>, project: &str, version: u64, path: &
         version,
         escape_html_attribute(path),
     );
-    let tag = tag.as_bytes();
-    let close = b"</body>";
-    let insertion = html
-        .windows(close.len())
-        .rposition(|candidate| candidate.eq_ignore_ascii_case(close));
-    let mut injected = Vec::with_capacity(html.len() + tag.len());
-    if let Some(index) = insertion {
-        injected.extend_from_slice(&html[..index]);
-        injected.extend_from_slice(tag);
-        injected.extend_from_slice(&html[index..]);
-    } else {
-        injected.append(&mut html);
-        injected.extend_from_slice(tag);
-    }
-    injected
+    html.extend_from_slice(tag.as_bytes());
+    html
 }
 pub struct ServeOptions<'a> {
     pub default_expires_in: &'a str,

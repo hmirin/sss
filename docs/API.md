@@ -51,7 +51,7 @@ Quota defaults are 500 MiB per project and 10 GiB across the server. The server 
 
 All snapshots use current project viewing authentication, including missing asset requests. Responses include guessed MIME types, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, a no-referrer policy, and a CSP disabling workers and cross-origin framing. Projects share an origin.
 
-When a project's `comments` setting is true, HTML responses receive a script tag immediately before the last `</body>` or at the end of the file if there is no closing body tag. The stored snapshot is unchanged. Non-HTML responses are unchanged. The injected script and viewer endpoints are disabled when `comments` is false; disabled viewer endpoints return 404. The `comments` setting defaults to false. POST accepts `comments: true|false`; PATCH accepts the field with the same boolean values and requires shared administration authentication.
+When a project's `comments` setting is true, HTML responses receive a script tag at the end of the response. The stored snapshot is unchanged. Non-HTML responses are unchanged. The injected script and viewer endpoints are disabled when `comments` is false; disabled viewer endpoints return 404. The `comments` setting defaults to false. POST accepts `comments: true|false`; PATCH accepts the field with the same boolean values and requires shared administration authentication.
 
 ### Comments
 

@@ -92,7 +92,8 @@ def exercise_comments(binary):
             start()
             public = root / 'public'
             (public / 'docs').mkdir(parents=True)
-            (public / 'index.html').write_bytes(b'<html><body>first</body><body class="last">last</body></html>')
+            index = b'<!doctype html><html><body><h1>Title</h1></body></html><!-- mentions </body> -->'
+            (public / 'index.html').write_bytes(index)
             (public / 'style.css').write_bytes(b'body { color: red; }')
             (public / 'docs' / 'a.html').write_bytes(b'<main>nested</main>')
             (public / 'binary.html').write_bytes(b'<BODY>\xff</BODY>')
@@ -113,14 +114,13 @@ def exercise_comments(binary):
             html = request(f'/s/{project}/')[1]
             script_tag = (f'<script src="/s/{project}/_sss/comments.js" data-sss-project="{project}" '
                           f'data-sss-version="1" data-sss-path="index.html" defer></script>').encode()
-            assert html.endswith(script_tag + b'</body></html>')
-            assert html.rfind(script_tag) < html.rfind(b'</body>')
+            assert html == index + script_tag
             fixed_html = request(f'/s/{project}/versions/1/')[1]
-            assert script_tag in fixed_html
+            assert fixed_html == index + script_tag
             nested = request(f'/s/{project}/docs/a.html')[1]
             assert f'data-sss-path="docs/a.html"'.encode() in nested
             binary_html = request(f'/s/{project}/binary.html')[1]
-            assert b'\xff' in binary_html and binary_html.endswith(script_tag.replace(b'index.html', b'binary.html') + b'</BODY>')
+            assert binary_html == (public / 'binary.html').read_bytes() + script_tag.replace(b'index.html', b'binary.html')
             append_html = request(f'/s/{project}/append.html')[1]
             assert append_html == (public / 'append.html').read_bytes() + script_tag.replace(b'index.html', b'append.html')
             assert request(f'/s/{project}/style.css')[1] == (public / 'style.css').read_bytes()
