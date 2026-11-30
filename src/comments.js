@@ -76,15 +76,15 @@
     <div class="root">
       <div class="layer"><div class="hl"></div><div class="pins"></div></div>
       <div class="fab">
-        <button class="list" aria-pressed="false" aria-label="コメント一覧"><span class="label">一覧</span><span class="count">0</span></button>
-        <button class="mode" aria-pressed="false">＋ コメント</button>
+        <button class="list" aria-pressed="false" aria-label="Comments"><span class="label">Comments</span><span class="count">0</span></button>
+        <button class="mode" aria-pressed="false">+ Comment</button>
       </div>
-      <div class="bar" hidden>コメントする場所をタップ<button class="btn small cancel-mode">やめる</button></div>
-      <div class="menu" hidden><button class="menu-add">ここにコメント</button><small>Shift＋右クリックでブラウザのメニュー</small></div>
+      <div class="bar" hidden>Tap what you want to comment on<button class="btn small cancel-mode">Cancel</button></div>
+      <div class="menu" hidden><button class="menu-add">Comment here</button><small>Shift + right-click for the browser menu</small></div>
       <div class="composer card" hidden>
         <div class="quote target"></div>
-        <textarea placeholder="コメントを書く" aria-label="コメント" maxlength="${LIMITS.body}"></textarea>
-        <div class="row"><span class="err"></span><button class="btn cancel">キャンセル</button><button class="btn primary save">保存</button></div>
+        <textarea placeholder="Write a comment" aria-label="Comment" maxlength="${LIMITS.body}"></textarea>
+        <div class="row"><span class="err"></span><button class="btn cancel">Cancel</button><button class="btn primary save">Save</button></div>
       </div>
       <div class="panel card" hidden></div>
     </div>`;
@@ -165,7 +165,7 @@
       const pin = document.createElement("button");
       pin.className = c.status === "resolved" ? "pin done" : "pin";
       pin.textContent = String(i + 1);
-      pin.setAttribute("aria-label", `コメント${i + 1}`);
+      pin.setAttribute("aria-label", `Comment ${i + 1}`);
       pin.style.left = `${Math.min(r.left + r.width, document.documentElement.scrollWidth - 14)}px`;
       pin.style.top = `${r.top}px`;
       pin.addEventListener("click", (e) => {
@@ -193,9 +193,9 @@
     const list = here();
     const open = list.filter((c) => c.status === "open").length;
     ui.panel.textContent = "";
-    ui.panel.appendChild(el("h2", "", `コメント（未解決 ${open}件）`));
+    ui.panel.appendChild(el("h2", "", `Comments (${open} open)`));
     if (!list.length) {
-      ui.panel.appendChild(el("div", "empty", "まだコメントはありません。"));
+      ui.panel.appendChild(el("div", "empty", "No comments yet."));
       return;
     }
     list.forEach((c, i) => {
@@ -203,21 +203,21 @@
       const item = el("div", "item" + (c.status === "resolved" ? " done" : "") + (target ? "" : " lost"));
       const head = el("div", "head");
       head.append(el("span", "num", String(i + 1)),
-        el("span", "", `v${c.version}で付けた` + (c.status === "resolved" && c.fixed_in ? ` ・ v${c.fixed_in}で対応済み` : c.status === "resolved" ? " ・ 対応済み" : "")));
-      item.append(head, el("div", "quote", c.selected_text ? `「${c.selected_text}」` : c.element_text || `<${c.selector}>`), el("div", "body", c.body));
-      if (!target && c.status === "open") item.appendChild(el("div", "note", `この版（v${version}）には対象の要素がありません`));
+        el("span", "", `On v${c.version}` + (c.status === "resolved" && c.fixed_in ? ` · fixed in v${c.fixed_in}` : c.status === "resolved" ? " · resolved" : "")));
+      item.append(head, el("div", "quote", c.selected_text ? `“${c.selected_text}”` : c.element_text || `<${c.selector}>`), el("div", "body", c.body));
+      if (!target && c.status === "open") item.appendChild(el("div", "note", `Not found on this version (v${version})`));
       const acts = el("div", "acts");
       if (target) {
-        acts.appendChild(button("場所を見る", () => {
+        acts.appendChild(button("Show", () => {
           showPanel(false);
           target.scrollIntoView({ block: "center", behavior: "smooth" });
           setTimeout(() => placeHighlight(target, true), 350);
         }));
       }
-      acts.appendChild(button(c.status === "open" ? "解決にする" : "未解決に戻す", () =>
+      acts.appendChild(button(c.status === "open" ? "Resolve" : "Reopen", () =>
         send("PATCH", `/${c.number}`, c.status === "open" ? { status: "resolved", fixed_in: version } : { status: "open" })));
-      acts.appendChild(button("削除", () => {
-        if (confirm("このコメントを削除しますか？")) send("DELETE", `/${c.number}`);
+      acts.appendChild(button("Delete", () => {
+        if (confirm("Delete this comment?")) send("DELETE", `/${c.number}`);
       }));
       item.appendChild(acts);
       ui.panel.appendChild(item);
@@ -255,7 +255,7 @@
     try {
       await request(method, suffix, body);
     } catch (e) {
-      alert(`コメントを更新できませんでした: ${e.message}`);
+      alert(`Could not update the comment: ${e.message}`);
     }
     await load();
   }
@@ -279,7 +279,7 @@
     closeMenu();
     draft = { target, selected };
     placeHighlight(target);
-    ui.target.textContent = selected ? `「${selected}」` : textOf(target) || `<${target.localName}>`;
+    ui.target.textContent = selected ? `“${selected}”` : textOf(target) || `<${target.localName}>`;
     ui.err.textContent = "";
     ui.text.value = "";
     ui.composer.hidden = false;
@@ -318,7 +318,7 @@
       closeComposer();
       await load();
     } catch (e) {
-      ui.err.textContent = `保存できませんでした: ${e.message}`;
+      ui.err.textContent = `Could not save: ${e.message}`;
     } finally {
       ui.save.disabled = false;
     }
