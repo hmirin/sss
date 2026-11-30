@@ -48,9 +48,9 @@ SQLite records project policy, current version, the next version number, and ret
 
 Back up the entire data directory while the service is stopped. Restore it with its original permissions. Delete obsolete versions to reclaim disk, or configure expiration with `on_expire=delete`. Current versions cannot be deleted. Expiration with `retain` does not reclaim storage. Retained expired content and its project, version, directory, and file reserves continue to count against the server quota after restart. Expiration with `delete` releases those charges only after successful cleanup.
 
-New stores use SQLite `user_version=4`. This build atomically upgrades a format 2 or 3 store on first startup by adding the required `projects.on_expire` column. Format 2 stores also gain the required `max_storage` field; format 3 project limits are preserved. Every existing project gets the historical `delete` policy, independently of the configured server default. The conversion preserves all existing project fields, versions, lifetimes, exact deadlines, and files. It runs once. Other unsupported formats, including the API-key prototype, are rejected without migration.
+New stores use SQLite `user_version=5`. This build atomically upgrades formats 2–4 on first startup. Format 2 gains `max_storage`; formats 2 and 3 gain `on_expire` with the historical `delete` policy. Every upgraded format gains `projects.comments` (default false), `projects.next_comment`, and the comments table. The conversion preserves all existing project fields, versions, lifetimes, exact deadlines, and files. Other unsupported formats, including the API-key prototype, are rejected without migration.
 
-Binaries without format 4 support refuse the upgraded store before cleanup. Keep a stopped-server backup of the complete pre-upgrade store if you may need to return to an older binary. A binary downgrade alone cannot open format 4.
+Binaries without format 5 support refuse the upgraded store before cleanup. Keep a stopped-server backup of the complete pre-upgrade store if you may need to return to an older binary. A binary downgrade alone cannot open format 5.
 
 ## Updating
 

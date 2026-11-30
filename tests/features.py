@@ -433,14 +433,16 @@ def exercise_features(binary):
                 start(None, 'retain')
                 after = stored()
                 assert [row[:6] for row in after[0]] == [row[:6] for row in before[0]]
-                assert all(row[-2] == (777777 if legacy_format == 3 else 524288000) for row in after[0])
-                assert all(row[-1] == 'delete' for row in after[0])
+                assert all(row[-4] == (777777 if legacy_format == 3 else 524288000) for row in after[0])
+                assert all(row[-3] == 'delete' for row in after[0])
+                assert all(row[-2:] == (0, 1) for row in after[0])
                 assert after[1:] == before[1:]
                 with sqlite3.connect(data/'sss.db') as db:
-                    assert db.execute('PRAGMA user_version').fetchone()[0] == 4
+                    assert db.execute('PRAGMA user_version').fetchone()[0] == 5
                     assert db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
                     column = next(c for c in db.execute('PRAGMA table_info(projects)') if c[1] == 'on_expire')
                     assert column[2] == 'TEXT' and column[3] == 1
+                    assert db.execute("SELECT COUNT(*) FROM comments").fetchone()[0] == 0
                 for project_id in ['0123456789ab', 'abcdef012345']:
                     info = cli('info', '--project', project_id)
                     assert info['on_expire'] == 'delete'

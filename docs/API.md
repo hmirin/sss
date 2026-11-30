@@ -7,18 +7,23 @@ Shared server credentials authorize administration and access to active projects
 | Method | Path | Body / result | Authentication |
 |---|---|---|---|
 | GET | `/health` | `status`, `version` | None |
-| POST | `/api/projects` | Optional `name`, `auth`, `expires_in`, `max_storage`, `on_expire`; returns `id`, `url`, `expires_in_seconds`, `expires_at`, `max_storage_bytes`, `on_expire` | Shared |
-| GET | `/api/projects` | `projects` array with `id`, `name`, `version`, `expires_in_seconds`, `expires_at`, `on_expire` | Shared |
-| GET | `/api/projects/{id}` | Metadata, current file count/bytes, total storage_bytes, quota_used_bytes, max_storage_bytes, auth modes, `expires_in_seconds`, `expires_at`, `on_expire` | Edit |
+| POST | `/api/projects` | Optional `name`, `auth`, `expires_in`, `max_storage`, `on_expire`, `comments`; returns `id`, `url`, `expires_in_seconds`, `expires_at`, `max_storage_bytes`, `on_expire`, `comments` | Shared |
+| GET | `/api/projects` | `projects` array with `id`, `name`, `version`, `expires_in_seconds`, `expires_at`, `on_expire`, `comments` | Shared |
+| GET | `/api/projects/{id}` | Metadata, current file count/bytes, total storage_bytes, quota_used_bytes, max_storage_bytes, auth modes, `expires_in_seconds`, `expires_at`, `on_expire`, `comments`, `open_comments` | Edit |
 | GET | `/api/projects/{id}/manifest` | Current metadata and file hashes | Edit |
-| PATCH | `/api/projects/{id}` | Optional `name`, `auth.view`, `auth.write`, `expires_in`, `max_storage`, `on_expire`; returns `expires_in_seconds`, `expires_at`, `max_storage_bytes`, `on_expire` | Shared |
+| PATCH | `/api/projects/{id}` | Optional `name`, `auth.view`, `auth.write`, `expires_in`, `max_storage`, `on_expire`, `comments`; returns `expires_in_seconds`, `expires_at`, `max_storage_bytes`, `on_expire`, `comments` | Shared |
+| GET | `/api/projects/{id}/comments?status=open\|resolved\|all` | `project`, `current`, `comments_enabled`, `open`, filtered `comments` | Edit |
+| PATCH | `/api/projects/{id}/comments/{n}` | Update comment `status`, `fixed_in`, and/or `body`; returns the comment | Edit |
 | GET | `/api/status` | Server version, authentication_required, default_expires_in_seconds, default_view_auth, quota_used_bytes, max_total_storage_bytes, default_on_expire | Shared |
 | GET | `/api/projects/{id}/versions/{n}/files/{path}` | Raw snapshot file bytes for diff | Edit |
-| POST | `/api/projects/{id}/versions` | Publish a snapshot; returns `expires_at`; see below | Edit |
+| POST | `/api/projects/{id}/versions` | Publish a snapshot; returns `expires_at` and `open_comments`; see below | Edit |
 | GET | `/api/projects/{id}/versions` | `project`, `current`, `versions` (integers) | Edit |
 | PUT | `/api/projects/{id}/current` | `version`, `base_revision`; returns `expires_in_seconds`, `expires_at`, `on_expire` | Edit |
 | DELETE | `/api/projects/{id}/versions/{n}` | Delete a non-current version | Edit |
 | DELETE | `/api/projects/{id}` | Delete project and all snapshots | Edit |
+| GET | `/s/{id}/_sss/comments.js` | Injected comment UI script | View |
+| GET, POST | `/s/{id}/_sss/comments` | List all comments; create a comment | View |
+| PATCH, DELETE | `/s/{id}/_sss/comments/{n}` | Update or delete one comment | View |
 
 A new project has no published version (`current` / `version` is 0). Its site returns 404 until first publication.
 
@@ -42,9 +47,29 @@ Quota defaults are 500 MiB per project and 10 GiB across the server. The server 
 
 ## Static Content
 
-`/s/{id}/` serves the current snapshot; `/s/{id}/versions/{n}/` serves a retained snapshot. Trailing-slash paths resolve to `index.html`. Version numbers are canonical integers without leading zeros. The top-level `versions/` namespace cannot be uploaded.
+`/s/{id}/` serves the current snapshot; `/s/{id}/versions/{n}/` serves a retained snapshot. Trailing-slash paths resolve to `index.html`. Version numbers are canonical integers without leading zeros. The top-level `versions/` and `_sss/` namespaces cannot be uploaded.
 
 All snapshots use current project viewing authentication, including missing asset requests. Responses include guessed MIME types, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, a no-referrer policy, and a CSP disabling workers and cross-origin framing. Projects share an origin.
+
+When a project's `comments` setting is true, HTML responses receive a script tag immediately before the last `</body>` or at the end of the file if there is no closing body tag. The stored snapshot is unchanged. Non-HTML responses are unchanged. The injected script and viewer endpoints are disabled when `comments` is false; disabled viewer endpoints return 404. The `comments` setting defaults to false. POST accepts `comments: true|false`; PATCH accepts the field with the same boolean values and requires shared administration authentication.
+
+### Comments
+
+Viewer endpoints use the same viewing authentication and expiration gate as static files. The comments script and viewer APIs also require comments to be enabled. Viewer GET returns all comments in number order. POST creates an open comment and returns 201. Its JSON body has `version`, `path`, `selector`, `element_text`, `element_html`, `selected_text`, `viewport: {"width":390,"height":844}`, and `body`. `version` must exist; `path` must be a valid publish path. Character limits are selector 1–1000, element_text 0–500, element_html 0–2000, selected_text null or 1–1000, and trimmed body 1–4000. Viewport width and height must each be integers from 1 to 100000. Unknown fields and invalid values return 400. The body is trimmed before storage.
+
+Each comment response has the same shape:
+
+```json
+{"number":1,"version":2,"path":"index.html","selector":"main > h1:nth-of-type(1)","element_text":"Title","element_html":"<h1>Title</h1>","selected_text":null,"viewport":{"width":390,"height":844},"body":"Please adjust this title.","status":"open","fixed_in":null,"created_at":1764460800,"updated_at":1764460800}
+```
+
+Timestamps are Unix seconds. Comment numbers increase for the lifetime of the project and are not reused after deletion. Comments do not count against storage quotas; each project can hold at most 1000 comments, after which creation returns 507 `comment limit reached`. Deleting a project also deletes its comments.
+
+Publisher listing requires project editing access and works whether comments are enabled or not. The status filter defaults to `open`; accepted values are `open`, `resolved`, and `all`. The response's `open` field always counts every open comment, regardless of the filter. Publisher PATCH uses the same update rules as viewer PATCH.
+
+PATCH accepts at least one of `status` (`open` or `resolved`), `fixed_in` (an existing version number or null), and `body` (trimmed, 1–4000 characters). `fixed_in` must be null unless the resulting status is resolved. Opening a comment clears `fixed_in`; resolving without a supplied version stores null. Every update sets `updated_at`. DELETE returns `{"deleted":true,"number":1}`; an unknown number returns 404.
+
+Viewer POST, PATCH, and DELETE reject a present `Sec-Fetch-Site` other than `same-origin`, or a present `Origin` whose host and port differ from `Host`, with 403. These requests require `application/json`.
 
 On project creation, an omitted `auth.view` uses the server's `default_view_auth` setting (`inherit` unless configured as `none`). This also applies when `auth` contains only `write`. An explicit viewing rule always wins, including `inherit`. An omitted `auth.write` remains `inherit`. The resolved rules are stored with the project; server default changes never reinterpret existing rules. PATCH continues to preserve omitted rules.
 
