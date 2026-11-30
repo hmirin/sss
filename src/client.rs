@@ -1,4 +1,4 @@
-use crate::{auth::Rule, hash, valid_path, Cli, Command, ProjectArgs};
+use crate::{auth::Rule, hash, valid_path, Cli, Command, CommentAction, ProjectArgs};
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -61,6 +61,9 @@ fn project_body(args: &ProjectArgs) -> Result<Value> {
     }
     if let Some(value) = &args.max_storage {
         body["max_storage"] = json!(value);
+    }
+    if let Some(value) = args.comments {
+        body["comments"] = json!(value.enabled());
     }
     if let Some(name) = &args.name {
         body["name"] = json!(name)
@@ -315,6 +318,45 @@ pub async fn run(cli: &Cli) -> Result<()> {
                     Some(body),
                 )
                 .await?
+        }
+        Command::Comments { action, status } => {
+            let project = p()?;
+            match action {
+                None => {
+                    let suffix = status
+                        .map(|value| format!("?status={}", value.as_str()))
+                        .unwrap_or_default();
+                    client
+                        .call(
+                            Method::GET,
+                            &format!("/api/projects/{project}/comments{suffix}"),
+                            None,
+                        )
+                        .await?
+                }
+                Some(CommentAction::Resolve { number, fixed_in }) => {
+                    let mut body = json!({"status":"resolved"});
+                    if let Some(version) = fixed_in {
+                        body["fixed_in"] = json!(version);
+                    }
+                    client
+                        .call(
+                            Method::PATCH,
+                            &format!("/api/projects/{project}/comments/{number}"),
+                            Some(body),
+                        )
+                        .await?
+                }
+                Some(CommentAction::Reopen { number }) => {
+                    client
+                        .call(
+                            Method::PATCH,
+                            &format!("/api/projects/{project}/comments/{number}"),
+                            Some(json!({"status":"open"})),
+                        )
+                        .await?
+                }
+            }
         }
         Command::Versions => {
             client
