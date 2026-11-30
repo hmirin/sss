@@ -522,42 +522,46 @@ fn view_project(
     }
     Ok(row)
 }
-fn same_origin_request(h: &HeaderMap) -> Result<(), ApiError> {
-    let fetch_site_is_same_origin = h.get("sec-fetch-site").is_some_and(|value| {
-        value
-            .to_str()
-            .is_ok_and(|v| v.eq_ignore_ascii_case("same-origin"))
-    });
-    if h.contains_key("sec-fetch-site") && !fetch_site_is_same_origin {
-        return Err(ApiError(
+fn same_origin_request(h: &HeaderMap, public_url: &str) -> Result<(), ApiError> {
+    let rejected = || {
+        Err(ApiError(
             StatusCode::FORBIDDEN,
             "cross-site request rejected".into(),
-        ));
-    }
-    if let Some(origin) = h.get("origin") {
-        let origin = origin
-            .to_str()
-            .ok()
-            .and_then(|value| url::Url::parse(value).ok());
-        let host = h.get("host").and_then(|value| value.to_str().ok());
-        let matches = origin.as_ref().zip(host).is_some_and(|(origin, host)| {
-            let Some(origin_host) = origin.host_str() else {
-                return false;
-            };
-            let authority = match origin.port() {
-                Some(port) => format!("{origin_host}:{port}"),
-                None => origin_host.to_owned(),
-            };
-            authority.eq_ignore_ascii_case(host)
-        });
-        if !matches {
-            return Err(ApiError(
-                StatusCode::FORBIDDEN,
-                "cross-site request rejected".into(),
-            ));
+        ))
+    };
+    if let Some(site) = h.get("sec-fetch-site") {
+        if !site.as_bytes().eq_ignore_ascii_case(b"same-origin") {
+            return rejected();
         }
     }
-    Ok(())
+    let Some(origin) = h.get("origin") else {
+        return Ok(());
+    };
+    let Some(origin) = origin
+        .to_str()
+        .ok()
+        .and_then(|value| url::Url::parse(value).ok())
+    else {
+        return rejected();
+    };
+    let origin_authority = match (origin.host_str(), origin.port()) {
+        (Some(host), Some(port)) => format!("{host}:{port}"),
+        (Some(host), None) => host.to_owned(),
+        (None, _) => return rejected(),
+    };
+    let host_matches = h
+        .get("host")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|host| origin_authority.eq_ignore_ascii_case(host));
+    // A reverse proxy such as Tailscale Serve may rewrite Host to the
+    // loopback upstream, so the configured public URL also counts as ours.
+    let public_matches =
+        url::Url::parse(public_url).is_ok_and(|public| public.origin() == origin.origin());
+    if host_matches || public_matches {
+        Ok(())
+    } else {
+        rejected()
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -851,8 +855,8 @@ async fn create_viewer_comment(
     h: HeaderMap,
     Json(value): Json<Value>,
 ) -> Result<Response, ApiError> {
-    same_origin_request(&h)?;
     let mut s = state.lock().unwrap();
+    same_origin_request(&h, &s.public_url)?;
     view_project(&s, &h, &p, true)?;
     let body: NewComment = parse_comment_body(value)?;
     let (body, clean_body) = validate_new_comment(body)?;
@@ -865,8 +869,8 @@ async fn viewer_patch_comment(
     h: HeaderMap,
     Json(value): Json<Value>,
 ) -> ApiResult {
-    same_origin_request(&h)?;
     let mut s = state.lock().unwrap();
+    same_origin_request(&h, &s.public_url)?;
     view_project(&s, &h, &p, true)?;
     let patch = parse_comment_body(value)?;
     Ok(Json(patch_comment(&mut s, &p, number, patch)?.json()))
@@ -876,8 +880,8 @@ async fn delete_viewer_comment(
     Path((p, number)): Path<(String, u64)>,
     h: HeaderMap,
 ) -> ApiResult {
-    same_origin_request(&h)?;
     let s = state.lock().unwrap();
+    same_origin_request(&h, &s.public_url)?;
     view_project(&s, &h, &p, true)?;
     let deleted =
         s.db.execute(

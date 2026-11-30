@@ -57,7 +57,7 @@ def exercise_comments(binary):
             nonlocal server
             server = subprocess.Popen(
                 [binary, 'serve', '--port', str(port), '--data-dir', str(data),
-                 '--basic_auth', admin],
+                 '--basic_auth', admin, '--public-url', 'https://sss.example.test'],
                 env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             for _ in range(100):
                 try:
@@ -150,6 +150,12 @@ def exercise_comments(binary):
 
             assert request(f'/s/{project}/_sss/comments', 'POST', sample_comment(), headers={'Sec-Fetch-Site': 'cross-site'})[0] == 403
             assert request(f'/s/{project}/_sss/comments', 'POST', sample_comment(), headers={'Origin': 'http://attacker.invalid'})[0] == 403
+            proxied, proxied_comment, _ = request(f'/s/{project}/_sss/comments', 'POST', sample_comment(),
+                                                  headers={'Origin': 'https://sss.example.test', 'Sec-Fetch-Site': 'same-origin'})
+            assert proxied == 201, 'a reverse proxy may rewrite Host; the public URL origin is still accepted'
+            assert request(f"/s/{project}/_sss/comments/{proxied_comment['number']}", 'DELETE',
+                           headers={'Sec-Fetch-Site': 'same-origin'})[0] == 200
+            assert request(f'/s/{project}/_sss/comments', 'POST', sample_comment(), headers={'Origin': 'http://sss.example.test'})[0] == 403
             invalid = [
                 sample_comment(selector='s' * 1001),
                 sample_comment(element_text='t' * 501),
@@ -188,7 +194,7 @@ def exercise_comments(binary):
 
             with sqlite3.connect(data / 'sss.db') as db:
                 next_comment = db.execute('SELECT next_comment FROM projects WHERE id=?', [project]).fetchone()[0]
-                assert next_comment == 3
+                assert next_comment == 4, "the deleted proxy-case comment kept its number"
                 db.execute("INSERT INTO comments(project,number,version,path,selector,element_text,element_html,selected_text,viewport_width,viewport_height,body,status,fixed_in,created_at,updated_at) VALUES(?,99,1,'index.html','main','x','<main>x</main>',NULL,390,844,'untrusted viewer text','open',NULL,1,1)", [project])
             assert cli('config', '--project', project, '--comments', 'off')['comments'] is False
             assert request(f'/api/projects/{project}/comments', auth=admin)[0] == 200
