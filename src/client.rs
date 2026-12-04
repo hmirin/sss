@@ -257,7 +257,34 @@ pub async fn run(cli: &Cli) -> Result<()> {
                 .call(Method::POST, "/api/projects", Some(project_body(a)?))
                 .await?
         }
-        Command::List => client.call(Method::GET, "/api/projects", None).await?,
+        Command::List { closed } => {
+            let path = if *closed {
+                "/api/projects?closed=true"
+            } else {
+                "/api/projects"
+            };
+            client.call(Method::GET, path, None).await?
+        }
+        Command::Close => {
+            client
+                .call(Method::POST, &format!("/api/projects/{}/close", p()?), None)
+                .await?
+        }
+        Command::Resume { expires_in } => {
+            let body = if let Some(value) = expires_in {
+                crate::expiry::duration(value)?;
+                Some(json!({"expires_in":value}))
+            } else {
+                None
+            };
+            client
+                .call(
+                    Method::POST,
+                    &format!("/api/projects/{}/resume", p()?),
+                    body,
+                )
+                .await?
+        }
         Command::Info => {
             client
                 .call(Method::GET, &format!("/api/projects/{}", p()?), None)

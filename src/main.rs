@@ -71,7 +71,19 @@ pub enum Command {
     /// Create a project. Does not change the working directory or save credentials.
     New(ProjectArgs),
     /// List projects (shared authentication).
-    List,
+    List {
+        /// Include closed projects and expired projects retained by policy.
+        #[arg(long)]
+        closed: bool,
+    },
+    /// Close a project without changing its content or expiration.
+    Close,
+    /// Resume a closed or retained expired project.
+    Resume {
+        /// Replace the idle lifetime when resuming (e.g. 30d or none).
+        #[arg(long)]
+        expires_in: Option<String>,
+    },
     /// Show project URLs, storage usage, access rules, and expiration.
     Info,
     /// Diagnose server connectivity and authentication.
