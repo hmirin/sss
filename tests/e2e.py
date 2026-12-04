@@ -84,6 +84,12 @@ def exercise(shared):
                 assert request('/api/projects', 'POST', {})[0] == 401
                 assert request('/api/projects')[0] == 401
                 assert 'SSS_BASIC_AUTH' in cli('new', credential=None, ok=False)
+            delete_expired = cli('new', '--expires-in', '1s', '--on-expire', 'delete')['id']
+            time.sleep(1.1)
+            status, payload = request(f'/api/projects/{delete_expired}/resume', 'POST', credential=shared)
+            assert status == 409 and json.loads(payload) == {
+                'error': 'project expired with on_expire=delete and cannot be resumed'}, (status, payload)
+            assert '409' in cli('resume', '--project', delete_expired, ok=False)
             # Repeated creation in one directory, JSON by default, no binding file.
             first = cli('new', '--name', 'hello')
             p = first['id']
@@ -192,6 +198,66 @@ def exercise(shared):
             for project in [p, other, private, public]:
                 cli('delete', '--project', project)
             assert cli('list')['projects'] == []
+
+            managed = cli('new', '--expires-in', '1h', '--on-expire', 'retain',
+                          '--comments', 'on')['id']
+            published = cli('upload', 'index.html', '--project', managed)
+            original = cli('info', '--project', managed)
+            assert request(f'/s/{managed}/_sss/comments.js', credential=shared)[0] == 200
+            assert request(f'/s/{managed}/_sss/comments', credential=shared)[0] == 200
+            rejected = request(f'/api/projects/{managed}/resume', 'POST',
+                               {'unexpected': True}, shared)
+            assert rejected[0] == 400
+            unchanged = cli('resume', '--project', managed, '--expires-in', 'none')
+            assert unchanged['changed'] is False
+            assert unchanged['expires_at'] == original['expires_at']
+            closed = cli('close', '--project', managed)
+            assert closed['changed'] is True and closed['state'] == 'closed'
+            closed_again = cli('close', '--project', managed)
+            assert closed_again == dict(closed, changed=False)
+            assert managed not in [project['id'] for project in cli('list')['projects']]
+            hidden = next(project for project in cli('list', '--closed')['projects']
+                          if project['id'] == managed)
+            assert hidden['state'] == 'closed' and hidden['closed_at'] == closed['closed_at']
+            for path in [f'/s/{managed}/', f'/s/{managed}/versions/1/',
+                         f'/s/{managed}/_sss/comments.js', f'/s/{managed}/_sss/comments',
+                         f'/api/projects/{managed}', f'/api/projects/{managed}/manifest',
+                         f'/api/projects/{managed}/versions',
+                         f'/api/projects/{managed}/versions/1/files/index.html',
+                         f'/api/projects/{managed}/comments']:
+                assert request(path, credential=shared)[0] == 404, path
+
+            resumed = cli('resume', '--project', managed, '--expires-in', '30d')
+            assert resumed['changed'] is True
+            assert resumed['url'] == original['url']
+            assert resumed['version'] == published['version'] == original['version']
+            assert resumed['version_url'] == published['version_url'] == original['version_url']
+            assert resumed['expires_in_seconds'] == 30 * 86400
+            assert resumed['expires_at'] > original['expires_at']
+            assert request(f'/s/{managed}/', credential=shared)[0] == 200
+            assert request(f'/api/projects/{managed}', credential=shared)[0] == 200
+            assert request(f'/s/{managed}/_sss/comments', credential=shared)[0] == 200
+            assert cli('close', '--project', managed)['changed'] is True
+            unbounded = cli('resume', '--project', managed, '--expires-in', 'none')
+            assert unbounded['changed'] is True
+            assert unbounded['url'] == original['url']
+            assert unbounded['version'] == original['version']
+            assert unbounded['version_url'] == original['version_url']
+            assert unbounded['expires_in_seconds'] is None and unbounded['expires_at'] is None
+
+            retained_project = cli('new', '--expires-in', '5s', '--on-expire', 'retain')
+            retained = retained_project['id']
+            old_deadline = retained_project['expires_at']
+            time.sleep(max(0, old_deadline + .2 - time.time()))
+            expired = next(project for project in cli('list', '--closed')['projects']
+                           if project['id'] == retained)
+            assert expired['state'] == 'expired' and expired['closed_at'] is None
+            assert retained not in [project['id'] for project in cli('list')['projects']]
+            brought_back = cli('resume', '--project', retained)
+            assert brought_back['changed'] is True and brought_back['state'] == 'open'
+            assert brought_back['expires_at'] > old_deadline
+            assert cli('info', '--project', retained)['project'] == retained
+            assert retained not in [project['id'] for project in cli('list', '--closed')['projects']]
         finally:
             stop()
             log.close()
@@ -397,4 +463,4 @@ if __name__ == '__main__':
     skill = subprocess.check_output([BINARY, '--skill'], text=True)
     assert skill.startswith('---\nname: sss\n')
     assert 'SSS_API_KEY' not in skill
-    print('PASS: anonymous/shared/project auth, CLI precedence, multi-project workflow, version snapshots/rollback/deletion/restart, sync/dry-run/exclusions, atomic rejection, embedded skill')
+    print('PASS: anonymous/shared/project auth, CLI precedence, close/resume/list, multi-project workflow, version snapshots/rollback/deletion/restart, sync/dry-run/exclusions, atomic rejection, embedded skill')

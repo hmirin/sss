@@ -17,6 +17,7 @@ Flags override environment variables. Project selection is explicit and never fo
 ```sh
 sss new --name hello
 sss list
+sss list --closed
 sss new --name public --basic_auth_view none --basic_auth_write none
 sss new --name small --max-storage 500MiB
 sss new --name review --comments on
@@ -26,7 +27,7 @@ sss new --config -
 
 `new` returns `id`, `url`, `expires_in_seconds`, `expires_at`, `on_expire`, and `comments`. Page comments default to off; use `--comments on` to enable them at creation. `--comments` accepts `on` or `off`. Both `--basic_auth_view` and `--basic_auth_write` accept `inherit`, `none`, or `username:password`; omitting the viewing rule uses the server's `--default-view-auth` setting, and omitting the editing rule uses `inherit`. These set project policy. `--basic_auth` authenticates the request.
 
-`list` returns project entries with `id`, `name`, `version`, `expires_in_seconds`, `expires_at`, `on_expire`, and `comments`.
+`list` returns project entries with `id`, `name`, `version`, `expires_in_seconds`, `expires_at`, `on_expire`, and `comments`. `list --closed` returns closed projects and expired projects retained by policy, with `state` and `closed_at`; delete-policy expired projects are omitted.
 
 JSON config accepts `name`, `expires_in`, `max_storage`, `comments`, and `auth.view` / `auth.write`. Each auth object has `mode: inherit`, `mode: none`, or `mode: basic` with `username` and `password`. Explicit flags override the corresponding JSON fields. New projects default to a 500 MiB charged-storage quota across all versions.
 
@@ -76,6 +77,18 @@ sss config --project ID --config project-auth.json
 ```
 
 The JSON object contains `auth` just as on creation. Only supplied fields change. This command requires shared server credentials when configured; project editing credentials do not authorize it. Use `--name` to rename a project, `--expires-in` to set its idle lifetime or `none` to disable expiration, and `--max-storage` to change the charged-storage quota. Size values are positive whole numbers followed by `B`, `KiB`, `MiB`, or `GiB`. Lowering the limit below current usage keeps existing versions but blocks further publication until space is freed or the limit is raised.
+
+## Close and Resume
+
+```sh
+sss close --project a1b2c3
+sss list --closed
+sss resume --project a1b2c3
+sss resume --project a1b2c3 --expires-in 30d
+sss resume --project a1b2c3 --expires-in none
+```
+
+These commands use shared server authentication when configured. `close` hides the project from its URLs and project APIs without changing its expiration policy or content. `list --closed` shows closed projects and expired projects with `on_expire=retain`; expired delete-policy projects are omitted. `resume` restores a closed or retained expired project at the same URL and version. It resets an existing lifetime from the current time; `--expires-in` replaces that lifetime and `none` removes it. Resuming an open, unexpired project does nothing, even when the flag is supplied. An expired delete-policy project cannot be resumed and returns an error.
 
 ## Server
 
@@ -172,7 +185,7 @@ sss config --project a1b2c3 --name hello --basic_auth_view none --expires-in 7d
 
 Durations are positive whole numbers with `s`, `m`, `h`, `d`, or `w`; `none` disables expiration. JSON configuration accepts `"expires_in": "7d"` or `"expires_in": "none"`; CLI flags override JSON values.
 
-The deadline is the lifetime after the latest successful publish or rollback. Setting `expires_in` restarts it; `none` removes expiration. Name or authentication changes, reads, and deleting an old version do not renew it. Omitting the setting on `new` uses the server default, which is `none` unless configured. Omitting it on `config` preserves the current lifetime and deadline. Changing the server default never changes existing projects. Updating project settings requires shared server authentication when configured.
+The deadline is the lifetime after the latest successful publish, rollback, or resume. Setting `expires_in` restarts it; `none` removes expiration. Name or authentication changes, reads, and deleting an old version do not renew it. Omitting the setting on `new` uses the server default, which is `none` unless configured. Omitting it on `config` preserves the current lifetime and deadline. Changing the server default never changes existing projects. Updating project settings requires shared server authentication when configured.
 
 Choose what cleanup does with expired content:
 
@@ -190,4 +203,4 @@ JSON configuration accepts `"on_expire": "delete"` or `"on_expire": "retain"`. C
 
 Cleanup runs on startup and every 30 seconds and removes only expired projects with `on_expire=delete`; failed filesystem cleanup is retried. Retained expired projects and their metadata and version reserves remain charged against the server quota after restart. Use `info` or `list` to inspect `on_expire` and deadlines before they expire. `doctor` without a project reports `default_on_expire` and `default_expires_in_seconds` in its server administration check.
 
-Stores use SQLite format 5. First startup atomically converts formats 2–4, preserves existing settings, versions, lifetimes, deadlines, and files, and leaves comments disabled for existing projects. Formats 2 and 3 receive the historical `delete` policy; format 2 also gains its storage-limit field. Other unsupported formats are rejected. Older binaries without format 5 support refuse the upgraded store before cleanup. Preserve a stopped-server backup before upgrading if a downgrade may be needed.
+Stores use SQLite format 6. First startup atomically converts formats 2–5, preserves existing settings, versions, lifetimes, deadlines, comments, and files, and leaves projects open. Formats 2 and 3 receive the historical `delete` policy; format 2 also gains its storage-limit field. Other unsupported formats are rejected. Older binaries without format 6 support refuse the upgraded store before cleanup. Preserve a stopped-server backup before upgrading if a downgrade may be needed.
