@@ -5,6 +5,7 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use axum::{
+    body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -109,9 +110,9 @@ fn open(root: &FsPath, url: &str, credential: Option<&str>) -> Result<Store> {
         [],
         |r| r.get(0),
     )?;
-    if (exists && !matches!(version, 2..=5)) || (!exists && version != 0) {
+    if (exists && !matches!(version, 2..=6)) || (!exists && version != 0) {
         bail!(
-            "unsupported data format; expected format 2, 3, 4, or 5 (existing data was not migrated)"
+            "unsupported data format; expected format 2, 3, 4, 5, or 6 (existing data was not migrated)"
         )
     }
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
@@ -125,13 +126,16 @@ fn open(root: &FsPath, url: &str, credential: Option<&str>) -> Result<Store> {
     if exists && version < 5 {
         tx.execute_batch("ALTER TABLE projects ADD COLUMN comments INTEGER NOT NULL DEFAULT 0 CHECK(comments IN (0,1)); ALTER TABLE projects ADD COLUMN next_comment INTEGER NOT NULL DEFAULT 1;")?;
     }
-    tx.execute_batch("CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,revision TEXT NOT NULL,current INTEGER NOT NULL DEFAULT 0,next INTEGER NOT NULL DEFAULT 1,auth TEXT NOT NULL,max_storage INTEGER NOT NULL DEFAULT 524288000 CHECK(max_storage>0),on_expire TEXT NOT NULL DEFAULT 'delete' CHECK(on_expire IN ('delete','retain')),comments INTEGER NOT NULL DEFAULT 0 CHECK(comments IN (0,1)),next_comment INTEGER NOT NULL DEFAULT 1);
+    if exists && version < 6 {
+        tx.execute_batch("ALTER TABLE projects ADD COLUMN closed_at INTEGER;")?;
+    }
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,revision TEXT NOT NULL,current INTEGER NOT NULL DEFAULT 0,next INTEGER NOT NULL DEFAULT 1,auth TEXT NOT NULL,max_storage INTEGER NOT NULL DEFAULT 524288000 CHECK(max_storage>0),on_expire TEXT NOT NULL DEFAULT 'delete' CHECK(on_expire IN ('delete','retain')),comments INTEGER NOT NULL DEFAULT 0 CHECK(comments IN (0,1)),next_comment INTEGER NOT NULL DEFAULT 1,closed_at INTEGER);
         CREATE TABLE IF NOT EXISTS versions(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,number INTEGER NOT NULL,PRIMARY KEY(project,number));
         CREATE TABLE IF NOT EXISTS expiry(project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,lifetime INTEGER NOT NULL CHECK(lifetime>0),expires_at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS comments(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,number INTEGER NOT NULL,version INTEGER NOT NULL,path TEXT NOT NULL,selector TEXT NOT NULL,element_text TEXT NOT NULL,element_html TEXT NOT NULL,selected_text TEXT,viewport_width INTEGER NOT NULL,viewport_height INTEGER NOT NULL,body TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('open','resolved')),fixed_in INTEGER,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(project,number));
         CREATE INDEX IF NOT EXISTS expiry_time ON expiry(expires_at);
         DROP TABLE IF EXISTS expirations;
-        PRAGMA user_version=5;")?;
+        PRAGMA user_version=6;")?;
     tx.commit()?;
     let admin = credential
         .map(|v| {
@@ -212,36 +216,40 @@ fn project(s: &Store, p: &str) -> std::result::Result<Project, ApiError> {
     }
     let row =
         s.db.query_row(
-            "SELECT name,revision,current,next,auth,max_storage,on_expire,comments,next_comment FROM projects WHERE id=?1",
+            "SELECT closed_at,name,revision,current,next,auth,max_storage,on_expire,comments,next_comment FROM projects WHERE id=?1",
             [p],
             |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, u64>(2)?,
+                    r.get::<_, String>(2)?,
                     r.get::<_, u64>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, u64>(5)?,
-                    r.get::<_, ExpiryAction>(6)?,
-                    r.get::<_, bool>(7)?,
-                    r.get::<_, u64>(8)?,
+                    r.get::<_, u64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, u64>(6)?,
+                    r.get::<_, ExpiryAction>(7)?,
+                    r.get::<_, bool>(8)?,
+                    r.get::<_, u64>(9)?,
                 ))
             },
         )
         .optional()
         .map_err(anyhow::Error::from)?
         .ok_or_else(missing)?;
+    if row.0.is_some() {
+        return Err(missing());
+    }
     Ok(Project {
         expiry,
-        name: row.0,
-        revision: row.1,
-        current: row.2,
-        next: row.3,
-        access: serde_json::from_str(&row.4).map_err(anyhow::Error::from)?,
-        max_storage: row.5,
-        on_expire: row.6,
-        comments: row.7,
-        next_comment: row.8,
+        name: row.1,
+        revision: row.2,
+        current: row.3,
+        next: row.4,
+        access: serde_json::from_str(&row.5).map_err(anyhow::Error::from)?,
+        max_storage: row.6,
+        on_expire: row.7,
+        comments: row.8,
+        next_comment: row.9,
     })
 }
 fn auth(
@@ -375,15 +383,54 @@ async fn new_project(
         json!({"id":p,"url":format!("{}/s/{p}/",s.public_url),"expires_at":expiry.map(|e|e.expires_at),"expires_in_seconds":expiry.map(|e|e.lifetime),"max_storage_bytes":max_storage,"on_expire":on_expire,"comments":body.comments}),
     ))
 }
-async fn list_projects(State(state): State<Shared>, h: HeaderMap) -> ApiResult {
+#[derive(Default, Deserialize)]
+struct ProjectListQuery {
+    closed: Option<bool>,
+}
+async fn list_projects(
+    State(state): State<Shared>,
+    h: HeaderMap,
+    Query(query): Query<ProjectListQuery>,
+) -> ApiResult {
     let s = state.lock().unwrap();
     auth(&s, &h, None, "admin")?;
+    let now = crate::expiry::now();
+    if query.closed == Some(true) {
+        let mut q = s
+            .db
+            .prepare("SELECT projects.id,projects.name,projects.current,projects.closed_at,expiry.lifetime,expiry.expires_at,projects.on_expire,projects.comments FROM projects LEFT JOIN expiry ON expiry.project=projects.id WHERE (projects.closed_at IS NOT NULL OR expiry.expires_at <= ?1) AND (expiry.expires_at IS NULL OR expiry.expires_at > ?1 OR projects.on_expire='retain') ORDER BY projects.id")
+            .map_err(anyhow::Error::from)?;
+        let rows = q
+            .query_map([now], |r| {
+                let expires_at: Option<i64> = r.get(5)?;
+                let state = if expires_at.is_some_and(|at| at <= now) {
+                    "expired"
+                } else {
+                    "closed"
+                };
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "name": r.get::<_, String>(1)?,
+                    "version": r.get::<_, u64>(2)?,
+                    "state": state,
+                    "closed_at": r.get::<_, Option<i64>>(3)?,
+                    "expires_in_seconds": r.get::<_, Option<i64>>(4)?,
+                    "expires_at": expires_at,
+                    "on_expire": r.get::<_, ExpiryAction>(6)?,
+                    "comments": r.get::<_, bool>(7)?
+                }))
+            })
+            .map_err(anyhow::Error::from)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(anyhow::Error::from)?;
+        return Ok(Json(json!({"projects": rows})));
+    }
     let mut q = s
         .db
-        .prepare("SELECT id,name,current,(SELECT lifetime FROM expiry WHERE project=id),(SELECT expires_at FROM expiry WHERE project=id),on_expire,comments FROM projects WHERE id NOT IN (SELECT project FROM expiry WHERE expires_at <= unixepoch()) ORDER BY id")
+        .prepare("SELECT projects.id,projects.name,projects.current,expiry.lifetime,expiry.expires_at,projects.on_expire,projects.comments FROM projects LEFT JOIN expiry ON expiry.project=projects.id WHERE projects.closed_at IS NULL AND (expiry.expires_at IS NULL OR expiry.expires_at > ?1) ORDER BY projects.id")
         .map_err(anyhow::Error::from)?;
     let rows = q
-        .query_map([], |r| {
+        .query_map([now], |r| {
             Ok(json!({
                 "id":r.get::<_,String>(0)?,
                 "name":r.get::<_,String>(1)?,
@@ -398,6 +445,170 @@ async fn list_projects(State(state): State<Shared>, h: HeaderMap) -> ApiResult {
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(anyhow::Error::from)?;
     Ok(Json(json!({"projects":rows})))
+}
+async fn close_project(
+    State(state): State<Shared>,
+    Path(p): Path<String>,
+    h: HeaderMap,
+) -> ApiResult {
+    let s = state.lock().unwrap();
+    auth(&s, &h, None, "admin")?;
+    let row: Option<(Option<i64>, Option<i64>)> = s
+        .db
+        .query_row(
+            "SELECT projects.closed_at,expiry.expires_at FROM projects LEFT JOIN expiry ON expiry.project=projects.id WHERE projects.id=?1",
+            [&p],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(anyhow::Error::from)?;
+    let (closed_at, expires_at) = row.ok_or_else(missing)?;
+    if expires_at.is_some_and(|at| at <= crate::expiry::now()) {
+        return Err(missing());
+    }
+    let changed = closed_at.is_none();
+    let closed_at = match closed_at {
+        Some(value) => value,
+        None => {
+            let now = crate::expiry::now();
+            s.db.execute(
+                "UPDATE projects SET closed_at=?1 WHERE id=?2",
+                params![now, p],
+            )
+            .map_err(anyhow::Error::from)?;
+            now
+        }
+    };
+    Ok(Json(
+        json!({"project":p,"state":"closed","closed_at":closed_at,"changed":changed}),
+    ))
+}
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResumeProject {
+    expires_in: Option<String>,
+}
+struct ResumeState {
+    closed_at: Option<i64>,
+    version: u64,
+    comments: bool,
+    on_expire: ExpiryAction,
+    lifetime: Option<i64>,
+    expires_at: Option<i64>,
+}
+async fn resume_project(
+    State(state): State<Shared>,
+    Path(p): Path<String>,
+    h: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    let mut s = state.lock().unwrap();
+    auth(&s, &h, None, "admin")?;
+    let request: ResumeProject = if body.iter().all(u8::is_ascii_whitespace) {
+        ResumeProject::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|_| bad("invalid resume request"))?
+    };
+    let requested_lifetime = request
+        .expires_in
+        .as_deref()
+        .map(|value| crate::expiry::duration(value).map_err(|_| bad("invalid expires_in")))
+        .transpose()?;
+    let row: Option<ResumeState> = s
+        .db
+        .query_row(
+            "SELECT projects.closed_at,projects.current,projects.comments,projects.on_expire,expiry.lifetime,expiry.expires_at FROM projects LEFT JOIN expiry ON expiry.project=projects.id WHERE projects.id=?1",
+            [&p],
+            |r| {
+                Ok(ResumeState {
+                    closed_at: r.get(0)?,
+                    version: r.get(1)?,
+                    comments: r.get(2)?,
+                    on_expire: r.get(3)?,
+                    lifetime: r.get(4)?,
+                    expires_at: r.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(anyhow::Error::from)?;
+    let ResumeState {
+        closed_at,
+        version,
+        comments,
+        on_expire,
+        lifetime: old_lifetime,
+        expires_at: old_expires_at,
+    } = row.ok_or_else(missing)?;
+    let now = crate::expiry::now();
+    let expired = old_expires_at.is_some_and(|at| at <= now);
+    if expired && matches!(on_expire, ExpiryAction::Delete) {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "project expired with on_expire=delete and cannot be resumed".into(),
+        ));
+    }
+    let changed = closed_at.is_some() || expired;
+    if changed {
+        let lifetime = if request.expires_in.is_some() {
+            requested_lifetime.flatten()
+        } else {
+            old_lifetime
+        };
+        let expires_at = lifetime
+            .map(|seconds| {
+                now.checked_add(seconds)
+                    .ok_or_else(|| bad("expiration too large"))
+            })
+            .transpose()?;
+        let tx = s.db.transaction().map_err(anyhow::Error::from)?;
+        tx.execute("UPDATE projects SET closed_at=NULL WHERE id=?1", [&p])
+            .map_err(anyhow::Error::from)?;
+        if request.expires_in.is_some() {
+            tx.execute("DELETE FROM expiry WHERE project=?1", [&p])
+                .map_err(anyhow::Error::from)?;
+            if let (Some(lifetime), Some(expires_at)) = (lifetime, expires_at) {
+                tx.execute(
+                    "INSERT INTO expiry(project,lifetime,expires_at) VALUES(?1,?2,?3)",
+                    params![p, lifetime, expires_at],
+                )
+                .map_err(anyhow::Error::from)?;
+            }
+        } else if let Some(expires_at) = expires_at {
+            tx.execute(
+                "UPDATE expiry SET expires_at=?1 WHERE project=?2",
+                params![expires_at, p],
+            )
+            .map_err(anyhow::Error::from)?;
+        }
+        tx.commit().map_err(anyhow::Error::from)?;
+    }
+    let lifetime = if changed {
+        if request.expires_in.is_some() {
+            requested_lifetime.flatten()
+        } else {
+            old_lifetime
+        }
+    } else {
+        old_lifetime
+    };
+    let expires_at = if changed {
+        lifetime.and_then(|seconds| now.checked_add(seconds))
+    } else {
+        old_expires_at
+    };
+    Ok(Json(json!({
+        "project": p,
+        "state": "open",
+        "changed": changed,
+        "url": format!("{}/s/{p}/", s.public_url),
+        "version": version,
+        "version_url": if version == 0 { Value::Null } else { json!(format!("{}/s/{p}/versions/{version}/", s.public_url)) },
+        "expires_in_seconds": lifetime,
+        "expires_at": expires_at,
+        "on_expire": on_expire,
+        "comments": comments
+    })))
 }
 fn summary(s: &Store, p: &str, row: &Project) -> Value {
     json!({"project":p,"expires_at":row.expiry.map(|e|e.expires_at),"expires_in_seconds":row.expiry.map(|e|e.lifetime),"max_storage_bytes":row.max_storage,"on_expire":row.on_expire,"name":row.name,"revision":row.revision,"version":row.current,"url":format!("{}/s/{p}/",s.public_url),"version_url":if row.current==0 {Value::Null}else{json!(format!("{}/s/{p}/versions/{}/",s.public_url,row.current))}})
@@ -1753,6 +1964,8 @@ pub async fn serve(
         )
         .route("/api/status", get(status))
         .route("/api/projects", post(new_project).get(list_projects))
+        .route("/api/projects/{p}/close", post(close_project))
+        .route("/api/projects/{p}/resume", post(resume_project))
         .route("/api/projects/{p}/comments", get(publisher_comments))
         .route(
             "/api/projects/{p}/comments/{n}",
@@ -1858,7 +2071,7 @@ mod tests {
                 .db
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u64>(0))
                 .unwrap(),
-            5
+            6
         );
     }
 
@@ -1917,7 +2130,101 @@ mod tests {
                 .db
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, u64>(0))
                 .unwrap(),
-            5
+            6
         );
+    }
+
+    #[test]
+    fn upgrades_format_five_projects_preserving_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open(dir.path().join("sss.db")).unwrap();
+        db.execute_batch("CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,revision TEXT NOT NULL,current INTEGER NOT NULL DEFAULT 0,next INTEGER NOT NULL DEFAULT 1,auth TEXT NOT NULL,max_storage INTEGER NOT NULL DEFAULT 524288000 CHECK(max_storage>0),on_expire TEXT NOT NULL DEFAULT 'delete' CHECK(on_expire IN ('delete','retain')),comments INTEGER NOT NULL DEFAULT 0 CHECK(comments IN (0,1)),next_comment INTEGER NOT NULL DEFAULT 1); CREATE TABLE versions(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,number INTEGER NOT NULL,PRIMARY KEY(project,number)); CREATE TABLE expiry(project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,lifetime INTEGER NOT NULL CHECK(lifetime>0),expires_at INTEGER NOT NULL); CREATE TABLE comments(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,number INTEGER NOT NULL,version INTEGER NOT NULL,path TEXT NOT NULL,selector TEXT NOT NULL,element_text TEXT NOT NULL,element_html TEXT NOT NULL,selected_text TEXT,viewport_width INTEGER NOT NULL,viewport_height INTEGER NOT NULL,body TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('open','resolved')),fixed_in INTEGER,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(project,number)); PRAGMA user_version=5;").unwrap();
+        let access = serde_json::to_string(&Access::default().store().unwrap()).unwrap();
+        db.execute(
+            "INSERT INTO projects(id,name,revision,current,next,auth,max_storage,on_expire,comments,next_comment) VALUES('v5','kept','rev-v5',2,3,?1,777777,'retain',1,2)",
+            [access],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO versions(project,number) VALUES('v5',1),('v5',2)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO expiry(project,lifetime,expires_at) VALUES('v5',3600,?1)",
+            [crate::expiry::now() + 3600],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO comments(project,number,version,path,selector,element_text,element_html,selected_text,viewport_width,viewport_height,body,status,fixed_in,created_at,updated_at) VALUES('v5',1,2,'index.html','main > h1','Title','<h1>Title</h1>',NULL,390,844,'keep this comment','open',NULL,100,101)",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let store = open(dir.path(), "http://localhost:8080", None).unwrap();
+        let project = project(&store, "v5").unwrap();
+        assert_eq!(project.name, "kept");
+        assert_eq!(project.revision, "rev-v5");
+        assert_eq!(project.current, 2);
+        assert_eq!(project.next, 3);
+        assert_eq!(project.max_storage, 777777);
+        assert!(matches!(project.on_expire, ExpiryAction::Retain));
+        assert!(project.comments);
+        assert_eq!(project.next_comment, 2);
+        assert_eq!(project.expiry.unwrap().lifetime, 3600);
+        assert_eq!(
+            store
+                .db
+                .query_row(
+                    "SELECT count(*) FROM versions WHERE project='v5'",
+                    [],
+                    |r| r.get::<_, u64>(0)
+                )
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .db
+                .query_row(
+                    "SELECT body FROM comments WHERE project='v5' AND number=1",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+            "keep this comment"
+        );
+        assert!(store
+            .db
+            .query_row(
+                "SELECT closed_at IS NULL FROM projects WHERE id='v5'",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap());
+        assert_eq!(
+            store
+                .db
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, u64>(0))
+                .unwrap(),
+            6
+        );
+        drop(store);
+        assert!(open(dir.path(), "http://localhost:8080", None).is_ok());
+    }
+
+    #[test]
+    fn unsupported_format_message_lists_format_six() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open(dir.path().join("sss.db")).unwrap();
+        db.execute_batch("CREATE TABLE projects(id TEXT PRIMARY KEY); PRAGMA user_version=7;")
+            .unwrap();
+        drop(db);
+
+        let error = open(dir.path(), "http://localhost:8080", None)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("format 2, 3, 4, 5, or 6"));
     }
 }
