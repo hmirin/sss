@@ -72,7 +72,7 @@ pub enum Command {
     New(ProjectArgs),
     /// List projects (shared authentication).
     List {
-        /// Include closed projects and expired projects retained by policy.
+        /// List only closed projects and expired projects retained by policy.
         #[arg(long)]
         closed: bool,
     },

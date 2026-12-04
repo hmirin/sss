@@ -31,7 +31,7 @@ sss config --project ID --on-expire retain
 
 The server default applies only to new projects and does not set or change a lifetime. `new` and `config` accept `--on-expire delete` or `--on-expire retain`; JSON uses `on_expire`. CLI flags override JSON. Omission or `null` on creation inherits the server default; omission or `null` on config preserves the policy. Changing only the policy leaves the exact deadline unchanged. Disabling and re-enabling expiration preserves the policy.
 
-At the deadline, both policies make all current, image, fixed-version, raw file, and project API requests unavailable and omit the project from listing. Shared administrator credentials do not bypass expiration. Cleanup deletes only expired projects with `on_expire=delete`, on startup and every 30 seconds. Retained content keeps its files, rows, and deadline and consumes disk. No API browses or revives expired projects. Project summaries expose `on_expire`; `/api/status` and `doctor` without a project expose `default_on_expire`.
+At the deadline, both policies make all current, image, fixed-version, raw file, and project API requests unavailable and omit the project from listing. Shared administrator credentials do not bypass expiration. Cleanup deletes only expired projects with `on_expire=delete`, on startup and every 30 seconds. Retained content keeps its files, rows, and deadline and consumes disk. `list --closed` (`GET /api/projects?closed=true`) shows retained expired projects, and `resume` restores one; expired delete-policy projects cannot be resumed. Project summaries expose `on_expire`; `/api/status` and `doctor` without a project expose `default_on_expire`.
 
 ## Docker
 

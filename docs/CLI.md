@@ -197,7 +197,7 @@ sss serve --default-on-expire retain
 # Or set SSS_DEFAULT_ON_EXPIRE=retain in the server environment.
 ```
 
-`delete` removes the entire expired project and all its versions. `retain` keeps its files, versions, metadata, and exact deadline in server storage. Both policies make all project APIs and static URLs unavailable at the deadline, including images and fixed versions. Expired projects disappear from `list`, and shared administrator credentials cannot access them. There is no API to browse or revive expired retained projects.
+`delete` removes the entire expired project and all its versions. `retain` keeps its files, versions, metadata, and exact deadline in server storage. Both policies make all project APIs and static URLs unavailable at the deadline, including images and fixed versions. Expired projects disappear from the default `list`, and shared administrator credentials cannot access their content. `list --closed` shows retained expired projects, and `resume` brings one back at the same URL.
 
 JSON configuration accepts `"on_expire": "delete"` or `"on_expire": "retain"`. CLI flags override JSON values. New projects inherit the server default when the field is omitted or `null`. The product default is `delete`. Config omission or `null` preserves the project's policy. Changing only `on_expire` does not renew the deadline. The policy persists when expiration is disabled and applies if a lifetime is set again. Setting the server default changes only future projects and does not introduce a lifetime.
 
