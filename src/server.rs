@@ -561,12 +561,8 @@ async fn resume_project(
         ));
     }
     let changed = closed_at.is_some() || expired;
-    if changed {
-        let lifetime = if request.expires_in.is_some() {
-            requested_lifetime.flatten()
-        } else {
-            old_lifetime
-        };
+    let (lifetime, expires_at) = if changed {
+        let lifetime = requested_lifetime.unwrap_or(old_lifetime);
         let expires_at = lifetime
             .map(|seconds| {
                 now.checked_add(seconds)
@@ -594,20 +590,9 @@ async fn resume_project(
             .map_err(anyhow::Error::from)?;
         }
         tx.commit().map_err(anyhow::Error::from)?;
-    }
-    let lifetime = if changed {
-        if request.expires_in.is_some() {
-            requested_lifetime.flatten()
-        } else {
-            old_lifetime
-        }
+        (lifetime, expires_at)
     } else {
-        old_lifetime
-    };
-    let expires_at = if changed {
-        lifetime.and_then(|seconds| now.checked_add(seconds))
-    } else {
-        old_expires_at
+        (old_lifetime, old_expires_at)
     };
     Ok(Json(json!({
         "project": p,
