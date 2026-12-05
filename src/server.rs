@@ -67,8 +67,9 @@ impl IntoResponse for ApiError {
         r
     }
 }
-impl From<anyhow::Error> for ApiError {
-    fn from(e: anyhow::Error) -> Self {
+impl<E: Into<anyhow::Error>> From<E> for ApiError {
+    fn from(error: E) -> Self {
+        let e = error.into();
         eprintln!("server error: {e:#}");
         Self(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -221,8 +222,7 @@ fn project(s: &Store, p: &str) -> std::result::Result<Project, ApiError> {
             [p],
             expiry_row,
         )
-        .optional()
-        .map_err(anyhow::Error::from)?;
+        .optional()?;
     if expiry.is_some_and(|e| e.expires_at <= crate::expiry::now()) {
         return Err(missing());
     }
@@ -245,8 +245,7 @@ fn project(s: &Store, p: &str) -> std::result::Result<Project, ApiError> {
                 ))
             },
         )
-        .optional()
-        .map_err(anyhow::Error::from)?
+        .optional()?
         .ok_or_else(missing)?;
     if row.0.is_some() {
         return Err(missing());
@@ -257,7 +256,7 @@ fn project(s: &Store, p: &str) -> std::result::Result<Project, ApiError> {
         revision: row.2,
         current: row.3,
         next: row.4,
-        access: serde_json::from_str(&row.5).map_err(anyhow::Error::from)?,
+        access: serde_json::from_str(&row.5)?,
         max_storage: row.6,
         on_expire: row.7,
         comments: row.8,
@@ -367,28 +366,26 @@ async fn new_project(
     .map_err(|_| bad("invalid authentication settings"))?;
     let p = id(6);
     let rev = id(12);
-    let tx = s.db.transaction().map_err(anyhow::Error::from)?;
+    let tx = s.db.transaction()?;
     tx.execute(
         "INSERT INTO projects(id,name,revision,auth,max_storage,on_expire,comments) VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![
             p,
             body.name,
             rev,
-            serde_json::to_string(&access).map_err(anyhow::Error::from)?,
+            serde_json::to_string(&access)?,
             max_storage,
             on_expire,
             body.comments,
         ],
-    )
-    .map_err(anyhow::Error::from)?;
+    )?;
     if let Some(expiry) = expiry {
         tx.execute(
             "INSERT INTO expiry(project,lifetime,expires_at) VALUES(?1,?2,?3)",
             params![p, expiry.lifetime, expiry.expires_at],
-        )
-        .map_err(anyhow::Error::from)?;
+        )?;
     }
-    tx.commit().map_err(anyhow::Error::from)?;
+    tx.commit()?;
     s.quota_used = next_total;
     s.project_quota_used.insert(p.clone(), PROJECT_CHARGE);
     Ok(Json(
@@ -410,8 +407,7 @@ async fn list_projects(
     if query.closed == Some(true) {
         let mut q = s
             .db
-            .prepare("SELECT projects.id,projects.name,projects.current,projects.closed_at,expiry.lifetime,expiry.expires_at,projects.on_expire,projects.comments FROM projects LEFT JOIN expiry ON expiry.project=projects.id WHERE (projects.closed_at IS NOT NULL OR expiry.expires_at <= ?1) AND (expiry.expires_at IS NULL OR expiry.expires_at > ?1 OR projects.on_expire='retain') ORDER BY projects.id")
-            .map_err(anyhow::Error::from)?;
+            .prepare("SELECT projects.id,projects.name,projects.current,projects.closed_at,expiry.lifetime,expiry.expires_at,projects.on_expire,projects.comments FROM projects LEFT JOIN expiry ON expiry.project=projects.id WHERE (projects.closed_at IS NOT NULL OR expiry.expires_at <= ?1) AND (expiry.expires_at IS NULL OR expiry.expires_at > ?1 OR projects.on_expire='retain') ORDER BY projects.id")?;
         let rows = q
             .query_map([now], |r| {
                 let expires_at: Option<i64> = r.get(5)?;
@@ -431,16 +427,13 @@ async fn list_projects(
                     "on_expire": r.get::<_, ExpiryAction>(6)?,
                     "comments": r.get::<_, bool>(7)?
                 }))
-            })
-            .map_err(anyhow::Error::from)?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(anyhow::Error::from)?;
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         return Ok(Json(json!({"projects": rows})));
     }
     let mut q = s
         .db
-        .prepare("SELECT projects.id,projects.name,projects.current,expiry.lifetime,expiry.expires_at,projects.on_expire,projects.comments FROM projects LEFT JOIN expiry ON expiry.project=projects.id WHERE projects.closed_at IS NULL AND (expiry.expires_at IS NULL OR expiry.expires_at > ?1) ORDER BY projects.id")
-        .map_err(anyhow::Error::from)?;
+        .prepare("SELECT projects.id,projects.name,projects.current,expiry.lifetime,expiry.expires_at,projects.on_expire,projects.comments FROM projects LEFT JOIN expiry ON expiry.project=projects.id WHERE projects.closed_at IS NULL AND (expiry.expires_at IS NULL OR expiry.expires_at > ?1) ORDER BY projects.id")?;
     let rows = q
         .query_map([now], |r| {
             Ok(json!({
@@ -452,10 +445,8 @@ async fn list_projects(
                 "on_expire":r.get::<_,ExpiryAction>(5)?,
                 "comments":r.get::<_,bool>(6)?
             }))
-        })
-        .map_err(anyhow::Error::from)?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(anyhow::Error::from)?;
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(Json(json!({"projects":rows})))
 }
 async fn close_project(
@@ -472,8 +463,7 @@ async fn close_project(
             [&p],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()
-        .map_err(anyhow::Error::from)?;
+        .optional()?;
     let (closed_at, expires_at) = row.ok_or_else(missing)?;
     if expires_at.is_some_and(|at| at <= crate::expiry::now()) {
         return Err(missing());
@@ -486,8 +476,7 @@ async fn close_project(
             s.db.execute(
                 "UPDATE projects SET closed_at=?1 WHERE id=?2",
                 params![now, p],
-            )
-            .map_err(anyhow::Error::from)?;
+            )?;
             now
         }
     };
@@ -542,8 +531,7 @@ async fn resume_project(
                 })
             },
         )
-        .optional()
-        .map_err(anyhow::Error::from)?;
+        .optional()?;
     let ResumeState {
         closed_at,
         version,
@@ -569,27 +557,23 @@ async fn resume_project(
                     .ok_or_else(|| bad("expiration too large"))
             })
             .transpose()?;
-        let tx = s.db.transaction().map_err(anyhow::Error::from)?;
-        tx.execute("UPDATE projects SET closed_at=NULL WHERE id=?1", [&p])
-            .map_err(anyhow::Error::from)?;
+        let tx = s.db.transaction()?;
+        tx.execute("UPDATE projects SET closed_at=NULL WHERE id=?1", [&p])?;
         if request.expires_in.is_some() {
-            tx.execute("DELETE FROM expiry WHERE project=?1", [&p])
-                .map_err(anyhow::Error::from)?;
+            tx.execute("DELETE FROM expiry WHERE project=?1", [&p])?;
             if let (Some(lifetime), Some(expires_at)) = (lifetime, expires_at) {
                 tx.execute(
                     "INSERT INTO expiry(project,lifetime,expires_at) VALUES(?1,?2,?3)",
                     params![p, lifetime, expires_at],
-                )
-                .map_err(anyhow::Error::from)?;
+                )?;
             }
         } else if let Some(expires_at) = expires_at {
             tx.execute(
                 "UPDATE expiry SET expires_at=?1 WHERE project=?2",
                 params![expires_at, p],
-            )
-            .map_err(anyhow::Error::from)?;
+            )?;
         }
-        tx.commit().map_err(anyhow::Error::from)?;
+        tx.commit()?;
         (lifetime, expires_at)
     } else {
         (old_lifetime, old_expires_at)
@@ -871,13 +855,11 @@ fn parse_comment_body<T: serde::de::DeserializeOwned>(value: Value) -> Result<T,
     serde_json::from_value(value).map_err(|_| bad("invalid comment request"))
 }
 fn require_existing_version(s: &Store, p: &str, version: u64) -> Result<(), ApiError> {
-    let exists: bool =
-        s.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM versions WHERE project=?1 AND number=?2)",
-            params![p, version],
-            |row| row.get(0),
-        )
-        .map_err(anyhow::Error::from)?;
+    let exists: bool = s.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM versions WHERE project=?1 AND number=?2)",
+        params![p, version],
+        |row| row.get(0),
+    )?;
     if exists {
         Ok(())
     } else {
@@ -891,13 +873,11 @@ fn insert_comment(
     clean_body: String,
 ) -> Result<Comment, ApiError> {
     require_existing_version(s, p, body.version)?;
-    let count: u64 =
-        s.db.query_row(
-            "SELECT count(*) FROM comments WHERE project=?1",
-            [p],
-            |row| row.get(0),
-        )
-        .map_err(anyhow::Error::from)?;
+    let count: u64 = s.db.query_row(
+        "SELECT count(*) FROM comments WHERE project=?1",
+        [p],
+        |row| row.get(0),
+    )?;
     if count >= 1000 {
         return Err(ApiError(
             StatusCode::INSUFFICIENT_STORAGE,
@@ -913,12 +893,11 @@ fn insert_comment(
         )
     })?;
     let now = crate::expiry::now();
-    let tx = s.db.transaction().map_err(anyhow::Error::from)?;
+    let tx = s.db.transaction()?;
     tx.execute(
         "UPDATE projects SET next_comment=?1 WHERE id=?2",
         params![next_number, p],
-    )
-    .map_err(anyhow::Error::from)?;
+    )?;
     tx.execute(
         "INSERT INTO comments(project,number,version,path,selector,element_text,element_html,selected_text,viewport_width,viewport_height,body,status,fixed_in,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'open',NULL,?12,?12)",
         params![
@@ -935,9 +914,8 @@ fn insert_comment(
             clean_body,
             now,
         ],
-    )
-    .map_err(anyhow::Error::from)?;
-    tx.commit().map_err(anyhow::Error::from)?;
+    )?;
+    tx.commit()?;
     Ok(Comment {
         number,
         version: body.version,
@@ -1019,8 +997,7 @@ fn patch_comment(
             p,
             number,
         ],
-    )
-    .map_err(anyhow::Error::from)?;
+    )?;
     comment.body = updated_body;
     comment.status = status;
     comment.updated_at = updated_at;
@@ -1091,12 +1068,10 @@ async fn delete_viewer_comment(
     let s = state.lock().unwrap();
     same_origin_request(&h, &s.public_url)?;
     view_project(&s, &h, &p, true)?;
-    let deleted =
-        s.db.execute(
-            "DELETE FROM comments WHERE project=?1 AND number=?2",
-            params![p, number],
-        )
-        .map_err(anyhow::Error::from)?;
+    let deleted = s.db.execute(
+        "DELETE FROM comments WHERE project=?1 AND number=?2",
+        params![p, number],
+    )?;
     if deleted == 0 {
         return Err(missing());
     }
@@ -1367,14 +1342,7 @@ async fn update(
     }
     for k in desired.keys().filter(|k| !decoded.contains_key(*k)) {
         total = total
-            .checked_add(
-                usize::try_from(
-                    fs::metadata(old_root.join(k))
-                        .map_err(anyhow::Error::from)?
-                        .len(),
-                )
-                .map_err(anyhow::Error::from)?,
-            )
+            .checked_add(usize::try_from(fs::metadata(old_root.join(k))?.len())?)
             .ok_or_else(|| bad("project quota exceeded"))?;
     }
     if total > MAX_BYTES {
@@ -1456,11 +1424,10 @@ async fn delete_project(
     let mut s = state.lock().unwrap();
     auth(&s, &h, Some(&p), "write")?;
     project(&s, &p)?;
-    s.db.execute("DELETE FROM projects WHERE id=?1", [&p])
-        .map_err(anyhow::Error::from)?;
+    s.db.execute("DELETE FROM projects WHERE id=?1", [&p])?;
     let root = s.root.join("projects").join(&p);
     if root.exists() {
-        fs::remove_dir_all(root).map_err(anyhow::Error::from)?;
+        fs::remove_dir_all(root)?;
     }
     if let Some(used) = s.project_quota_used.remove(&p) {
         s.quota_used = s.quota_used.saturating_sub(used);
@@ -1531,31 +1498,28 @@ async fn config(
         Some(v) => expiry_for(crate::expiry::duration(&v).map_err(|_| bad("invalid expires_in"))?)
             .map_err(|_| bad("expiration too large"))?,
     };
-    let tx = s.db.transaction().map_err(anyhow::Error::from)?;
+    let tx = s.db.transaction()?;
     tx.execute(
         "UPDATE projects SET name=?1,auth=?2,max_storage=?3,on_expire=?4,comments=?5 WHERE id=?6",
         params![
             name,
-            serde_json::to_string(&access).map_err(anyhow::Error::from)?,
+            serde_json::to_string(&access)?,
             max_storage,
             on_expire,
             comments,
             p,
         ],
-    )
-    .map_err(anyhow::Error::from)?;
+    )?;
     if update_expiry {
-        tx.execute("DELETE FROM expiry WHERE project=?1", [&p])
-            .map_err(anyhow::Error::from)?;
+        tx.execute("DELETE FROM expiry WHERE project=?1", [&p])?;
         if let Some(expiry) = expiry {
             tx.execute(
                 "INSERT INTO expiry(project,lifetime,expires_at) VALUES(?1,?2,?3)",
                 params![p, expiry.lifetime, expiry.expires_at],
-            )
-            .map_err(anyhow::Error::from)?;
+            )?;
         }
     }
-    tx.commit().map_err(anyhow::Error::from)?;
+    tx.commit()?;
     Ok(Json(
         json!({"project":p,"updated":true,"expires_at":expiry.map(|e|e.expires_at),"expires_in_seconds":expiry.map(|e|e.lifetime),"max_storage_bytes":max_storage,"on_expire":on_expire,"comments":comments}),
     ))
@@ -1582,9 +1546,9 @@ async fn info(State(state): State<Shared>, Path(p): Path<String>, h: HeaderMap) 
     let root = s.root.join("projects").join(&p);
     if root.exists() {
         for entry in walkdir::WalkDir::new(&root).follow_links(false) {
-            let e = entry.map_err(anyhow::Error::from)?;
+            let e = entry?;
             if e.file_type().is_file() {
-                let size = e.metadata().map_err(anyhow::Error::from)?.len();
+                let size = e.metadata()?.len();
                 total_bytes += size;
                 if e.path().starts_with(root.join(row.current.to_string())) {
                     current_bytes += size;
@@ -1675,13 +1639,10 @@ async fn versions(State(state): State<Shared>, Path(p): Path<String>, h: HeaderM
     auth(&s, &h, Some(&p), "write")?;
     let row = project(&s, &p)?;
     let mut q =
-        s.db.prepare("SELECT number FROM versions WHERE project=?1 ORDER BY number")
-            .map_err(anyhow::Error::from)?;
+        s.db.prepare("SELECT number FROM versions WHERE project=?1 ORDER BY number")?;
     let nums = q
-        .query_map([&p], |r| r.get::<_, u64>(0))
-        .map_err(anyhow::Error::from)?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(anyhow::Error::from)?;
+        .query_map([&p], |r| r.get::<_, u64>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(Json(
         json!({"project":p,"current":row.current,"versions":nums}),
     ))
@@ -1693,13 +1654,11 @@ struct SelectVersion {
     base_revision: String,
 }
 fn has_version(s: &Store, p: &str, n: u64) -> std::result::Result<(), ApiError> {
-    let exists: bool =
-        s.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM versions WHERE project=?1 AND number=?2)",
-            params![p, n],
-            |r| r.get(0),
-        )
-        .map_err(anyhow::Error::from)?;
+    let exists: bool = s.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM versions WHERE project=?1 AND number=?2)",
+        params![p, n],
+        |r| r.get(0),
+    )?;
     if exists {
         Ok(())
     } else {
@@ -1722,14 +1681,13 @@ async fn rollback(
         ));
     }
     has_version(&s, &p, body.version)?;
-    let tx = s.db.transaction().map_err(anyhow::Error::from)?;
+    let tx = s.db.transaction()?;
     tx.execute(
         "UPDATE projects SET current=?1,revision=?2 WHERE id=?3",
         params![body.version, id(12), p],
-    )
-    .map_err(anyhow::Error::from)?;
+    )?;
     renew_expiry(&tx, &p)?;
-    tx.commit().map_err(anyhow::Error::from)?;
+    tx.commit()?;
     Ok(Json(summary(&s, &p, &project(&s, &p)?)))
 }
 async fn delete_version(
@@ -1754,9 +1712,8 @@ async fn delete_version(
     s.db.execute(
         "DELETE FROM versions WHERE project=?1 AND number=?2",
         params![p, n],
-    )
-    .map_err(anyhow::Error::from)?;
-    fs::remove_dir_all(path).map_err(anyhow::Error::from)?;
+    )?;
+    fs::remove_dir_all(path)?;
     s.quota_used = s.quota_used.saturating_sub(charge);
     if let Some(used) = s.project_quota_used.get_mut(&p) {
         *used = used.saturating_sub(charge);
