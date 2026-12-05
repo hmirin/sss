@@ -2,6 +2,14 @@
 
 All client commands return JSON. No client configuration file or login step is required.
 
+## Update Notices
+
+After a successful server-contacting command, sss compares the CLI and server versions with the latest stable release. Notices appear in a top-level `info` array in JSON and as one line per notice on stderr. Failed commands do not include notices. `SSS_NO_UPDATE_NOTICE=1` suppresses CLI checks and notices. The CLI first uses `X-SSS-Latest-Version` from the server, then a six-hour cache at `~/.cache/sss/update-check.json`, and checks the release redirect itself when neither is available.
+
+The server checks at startup and every six hours. Use `sss serve --update-check off` or `SSS_UPDATE_CHECK=off` to disable its checks and both release-check headers; the default is on. Set `SSS_RELEASE_URL` to a release redirect URL for a testing or mirror setup. It defaults to `https://github.com/hmirin/sss/releases/latest`; plain HTTP is accepted only for loopback hosts.
+
+When an `info` entry has code `UPDATE_AVAILABLE` or `SERVER_UPDATE_AVAILABLE`, show the reported versions and ask the user before updating. Never update automatically.
+
 ## Connection and Authentication
 
 | Option | Environment | Default |
@@ -151,7 +159,7 @@ sss comments reopen 12 --project ID
 
 Bare `sss comments` lists open comments. `--status` accepts `open`, `resolved`, or `all`. Resolving with `--fixed-in` records the published version that contains the fix; without it, `fixed_in` is null. Reopening clears `fixed_in`. Listing and updating comments require project editing access and continue to work while comments are disabled. Viewer comments are disabled by default and can be enabled or disabled with `sss config --project ID --comments on|off`.
 
-`doctor` reports the selected upstream, client/server versions, reachability, and authentication checks as JSON. Without a project it checks shared administration access; with `--project` it checks editing access to that project. It makes no changes and exits nonzero when a check fails.
+`doctor` reports the selected upstream, client/server versions, reachability, authentication checks, and an `update` object containing `cli`, `server`, `latest`, `checked_at`, and `source` (`server`, `cache`, `cli`, or `null`). `checked_at` is Unix seconds for the check result shown; when `source` is `server`, the CLI reads `X-SSS-Latest-Checked-At` even when checking a project with project-only credentials. Without a project it checks shared administration access; with `--project` it checks editing access to that project. It makes no changes and exits nonzero when a check fails.
 
 `diff` compares local files with the current published snapshot without publishing. Its JSON includes added, modified, and deleted paths and unified text patches. Binary/non-UTF-8 files and file pairs larger than 1 MiB report sizes with `content_omitted: true`. It uses editing credentials even when viewing has a separate password. If the published revision changes during comparison, retry the command.
 

@@ -389,6 +389,10 @@ sss update
 
 Install the latest release and refresh registered, unmodified sss skills. Use `sss update --check` to check without installing. Restart a running server after updating its binary.
 
+The server checks for the latest stable release at startup and every six hours, then advertises its version on `/api/*` and `/health`. After successful server commands, the CLI reports available CLI or server updates in JSON `info` and on stderr. Notices never update binaries automatically; agents must show the versions and ask the user before running an update. Set `SSS_NO_UPDATE_NOTICE=1` to suppress CLI notices, or use `sss serve --update-check off` / `SSS_UPDATE_CHECK=off` to disable server checks.
+
+For a release mirror or tests, set `SSS_RELEASE_URL`; it defaults to `https://github.com/hmirin/sss/releases/latest`. Plain HTTP is accepted only for loopback hosts.
+
 ### Agent Skill
 
 Print the bundled agent skill as Markdown in SKILL.md format:
