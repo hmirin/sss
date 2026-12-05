@@ -261,8 +261,9 @@ def exercise_features(binary):
             wait_for(cleanup_complete, seconds=35)
             cli('delete', '--project', p)
             cli('delete', '--project', noexpiry)
-            restart_expired = cli('new', '--expires-in', '2s')['id']
+            restart_expired = cli('new', '--expires-in', 'none')['id']
             cli('sync', str(public), '--project', restart_expired)
+            cli('config', '--project', restart_expired, '--expires-in', '2s')
             stop()
             time.sleep(2.1)
             start()
