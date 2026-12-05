@@ -106,6 +106,18 @@ sss delete-version <version> --project <id>
 
 Check the target project and version before changing or deleting them; the current version cannot be deleted until another is selected.
 
+## Project Lifecycle
+
+Close a project when it should no longer be reachable, and use `list --closed` to find closed or retained expired projects. Resume preserves the project URL and selected version; it also restarts any existing expiration deadline. Use `--expires-in 30d` to replace the lifetime or `--expires-in none` to remove it:
+
+```sh
+sss close --project <id>
+sss list --closed
+sss resume --project <id> --expires-in 30d
+```
+
+These are shared administration operations when the server has a shared credential. Expired projects with `on_expire=delete` cannot be resumed.
+
 ## Update
 
 When asked to update sss, run `sss update`. Use `sss update --check` for a read-only check. The updater verifies the signed release and replaces the binary, then refreshes registered, unmodified skills. It reports modified skills that it preserved. Read the new `sss --skill` output after updating. A running server requires a separate restart to use the new binary.
@@ -146,14 +158,14 @@ sss config --project ID --on-expire delete
 sss serve --default-on-expire retain
 ```
 
-The server also reads `SSS_DEFAULT_EXPIRES_IN`; the default is `none`. Accept positive whole numbers followed by s/m/h/d/w, or none. JSON settings use `expires_in` alongside name and auth; CLI flags take precedence. New projects inherit the server default when omitted; config preserves the current lifetime and deadline when omitted. The deadline is the lifetime after the latest successful publish or rollback. Setting `expires_in` restarts it. Name or authentication changes, reads, and deleting an old version do not renew it. Changing the server default does not change existing projects.
+The server also reads `SSS_DEFAULT_EXPIRES_IN`; the default is `none`. Accept positive whole numbers followed by s/m/h/d/w, or none. JSON settings use `expires_in` alongside name and auth; CLI flags take precedence. New projects inherit the server default when omitted; config preserves the current lifetime and deadline when omitted. The deadline is the lifetime after the latest successful publish, rollback, or resume. Setting `expires_in` restarts it. Name or authentication changes, reads, and deleting an old version do not renew it. Changing the server default does not change existing projects.
 
-`on_expire` is `delete` or `retain`, independent of the optional lifetime. `delete` removes expired files, metadata, and all versions during cleanup. `retain` keeps them and the exact deadline in server storage. Both make every project API, image, current URL, and fixed version URL unavailable at the deadline, including to shared administrators. Expired projects are omitted from list and cannot be browsed or revived through the API.
+`on_expire` is `delete` or `retain`, independent of the optional lifetime. `delete` removes expired files, metadata, and all versions during cleanup. `retain` keeps them and the exact deadline in server storage. Both make every project API, image, current URL, and fixed version URL unavailable at the deadline, including to shared administrators. Closed projects have the same access gate. Default `list` omits closed and expired projects; `list --closed` shows closed projects and expired projects with `on_expire=retain`. Resume can restore closed or retained expired projects, but cannot restore expired delete-policy projects.
 
 The server reads `SSS_DEFAULT_ON_EXPIRE`; the product default is `delete`. `--default-on-expire` overrides it for future projects only and does not set a lifetime. JSON settings accept `on_expire`; explicit CLI flags override JSON. Omission or null on creation inherits the server default; omission or null on config preserves the project's policy. Changing only the policy preserves the exact deadline. Disabling and re-enabling expiration preserves the policy. New/config/info/list expose on_expire, and doctor without a project reports default_on_expire in its server administration check.
 
 Cleanup runs on startup and every 30 seconds and deletes only due projects with on_expire=delete. Retained expired content and all quota reserves remain charged after restart. Reuse the user's agreed retention policy; do not invent a finite lifetime for permanent artifacts. Check expires_at and on_expire with info/list before expiration. Changes to authentication, name, expiration, and cleanup policy use shared administration authentication.
 
-Stores use SQLite format 5. First startup atomically upgrades formats 2–4, preserves existing content and settings, and leaves comments disabled for existing projects. Formats 2 and 3 receive the historical delete policy; format 2 also gains its storage-limit field. Other older formats are rejected. Older binaries without format 5 support refuse an upgraded store before cleanup. Preserve a stopped-server backup before upgrading when a downgrade may be needed.
+Stores use SQLite format 6. First startup atomically upgrades formats 2–5, preserves existing content and settings, and leaves projects open. Formats 2 and 3 receive the historical delete policy; format 2 also gains its storage-limit field. Other older formats are rejected. Older binaries without format 6 support refuse an upgraded store before cleanup. Preserve a stopped-server backup before upgrading when a downgrade may be needed.
 
 Retained storage quotas default to 500 MiB per project and 10 GiB for the server. Operators can change the global limit with `sss serve --max-total-storage SIZE` or `SSS_MAX_TOTAL_STORAGE`, and project administrators can set `sss new --max-storage SIZE` or `sss config --project ID --max-storage SIZE`. Sizes use B, KiB, MiB, or GiB. Quota usage includes reserves for versions, directories, and files, so even empty versions consume quota. A publish that exceeds either limit fails without deleting old versions; use `sss delete-version` or ask the administrator to adjust the limit. Project limit changes require shared administration authentication.

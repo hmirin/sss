@@ -7,6 +7,7 @@ View artifacts created by Codex, Claude, or other agents from any computer or mo
 
 - One binary: both the server and CLI.
 - Versions: every update creates a new numbered version. Roll back to any previous version.
+- Project access: close projects and resume closed or retained expired projects.
 - Page comments: mark elements on published pages and track fixes through the CLI.
 - Authentication: optional Basic authentication for administration, viewing, and editing.
 
@@ -224,7 +225,7 @@ sss config --project a1b2c3 --name hello --basic_auth_view none --expires-in 7d
 
 Durations are positive whole numbers with `s`, `m`, `h`, `d`, or `w`; `none` disables expiration. JSON configuration accepts `"expires_in": "7d"` or `"expires_in": "none"`; CLI flags override JSON values.
 
-The deadline is the lifetime after the latest successful publish or rollback. Setting `expires_in` restarts it; `none` removes expiration. Name or authentication changes, reads, and deleting an old version do not renew it. Omitting the setting on `new` uses the server default, which is `none` unless configured. Omitting it on `config` preserves the current lifetime and deadline. Changing the server default never changes existing projects. Updating project settings requires shared server authentication when configured.
+The deadline is the lifetime after the latest successful publish, rollback, or resume. Setting `expires_in` restarts it; `none` removes expiration. Name or authentication changes, reads, and deleting an old version do not renew it. Omitting the setting on `new` uses the server default, which is `none` unless configured. Omitting it on `config` preserves the current lifetime and deadline. Changing the server default never changes existing projects. Updating project settings requires shared server authentication when configured.
 
 Choose what cleanup does with expired content:
 
@@ -236,7 +237,7 @@ sss serve --default-on-expire retain
 # Or set SSS_DEFAULT_ON_EXPIRE=retain in the server environment.
 ```
 
-`delete` removes the entire expired project and all its versions. `retain` keeps its files, versions, metadata, and exact deadline in server storage. Both policies make all project APIs and static URLs unavailable at the deadline, including images and fixed versions. Expired projects disappear from `list`, and shared administrator credentials cannot access them. There is no API to browse or revive expired retained projects.
+`delete` removes the entire expired project and all its versions. `retain` keeps its files, versions, metadata, and exact deadline in server storage. Both policies make all project APIs and static URLs unavailable at the deadline, including images and fixed versions. Closed projects are unavailable in the same way. Default `list` omits closed and expired projects; `list --closed` shows closed and retained expired projects. Resume can restore a closed or retained expired project, but not an expired delete-policy project.
 
 JSON configuration accepts `"on_expire": "delete"` or `"on_expire": "retain"`. CLI flags override JSON values. New projects inherit the server default when the field is omitted or `null`. The product default is `delete`. Config omission or `null` preserves the project's policy. Changing only `on_expire` does not renew the deadline. The policy persists when expiration is disabled and applies if a lifetime is set again. Setting the server default changes only future projects and does not introduce a lifetime.
 
