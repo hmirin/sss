@@ -22,6 +22,7 @@ def exercise_comments(binary):
         origin = f'http://127.0.0.1:{port}'
         env = {key: value for key, value in os.environ.items() if not key.startswith('SSS_')}
         env.update(HOME=str(root), SSS_UPSTREAM=origin)
+        env.update(SSS_UPDATE_CHECK='off', SSS_NO_UPDATE_NOTICE='1')
         admin = 'admin:comments-secret'
         server = None
 

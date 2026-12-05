@@ -4,16 +4,45 @@ import base64
 import json
 import os
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 BINARY = str(Path(sys.argv[1]).resolve())
+
+
+def release_redirect(status=302, version='999.0.0'):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != '/releases/latest':
+                self.send_error(404)
+                return
+            self.send_response(status)
+            if status == 302:
+                self.send_header('Location',
+                    f'https://github.com/hmirin/sss/releases/tag/v{version}')
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f'http://127.0.0.1:{server.server_port}/releases/latest'
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
 
 
 def exercise(shared):
@@ -24,6 +53,7 @@ def exercise(shared):
         data = root / 'data'
         env = {k: v for k, v in os.environ.items() if not k.startswith('SSS_')}
         env['HOME'] = str(root)
+        env.update(SSS_UPDATE_CHECK='off', SSS_NO_UPDATE_NOTICE='1')
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
@@ -271,6 +301,7 @@ def exercise_request_timeout():
             port = sock.getsockname()[1]
         upstream = f'http://127.0.0.1:{port}'
         env = {k: v for k, v in os.environ.items() if not k.startswith('SSS_')}
+        env.update(SSS_UPDATE_CHECK='off', SSS_NO_UPDATE_NOTICE='1')
         env.update(SSS_LISTEN='127.0.0.1', SSS_PORT=str(port),
                    SSS_DATA_DIR=str(root / 'data'), SSS_PUBLIC_URL=upstream,
                    SSS_REQUEST_TIMEOUT_SECONDS='10')
@@ -342,6 +373,7 @@ def exercise_storage_quota():
             port = sock.getsockname()[1]
         upstream = f'http://127.0.0.1:{port}'
         env = {k: v for k, v in os.environ.items() if not k.startswith('SSS_')}
+        env.update(SSS_UPDATE_CHECK='off', SSS_NO_UPDATE_NOTICE='1')
         env.update(SSS_LISTEN='127.0.0.1', SSS_PORT=str(port),
                    SSS_DATA_DIR=str(root / 'data'), SSS_PUBLIC_URL=upstream,
                    SSS_UPSTREAM=upstream, SSS_MAX_TOTAL_STORAGE='256KiB')
@@ -448,8 +480,218 @@ def exercise_storage_quota():
                 server.stderr.close()
 
 
+def exercise_update_notices(binary):
+    current = subprocess.check_output([binary, '--version'], text=True).strip().split()[-1]
+    latest = '999.0.0'
+    with tempfile.TemporaryDirectory(prefix='sss-update-notices-') as tmp:
+        root = Path(tmp)
+        work = root / 'work'
+        work.mkdir()
+        data = root / 'data'
+        release, release_url = release_redirect(version=latest)
+        admin = 'admin:update-notices'
+        project_credential = 'writer:project-only'
+        port = free_port()
+        upstream = f'http://127.0.0.1:{port}'
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith('SSS_')}
+        env.update(HOME=str(root), XDG_CACHE_HOME=str(root / '.cache'), SSS_UPSTREAM=upstream,
+                   SSS_RELEASE_URL=release_url, SSS_UPDATE_CHECK='on', SSS_BASIC_AUTH=admin)
+        server = None
+
+        def cli(*args, extra_env=None):
+            child_env = dict(env, **(extra_env or {}))
+            return subprocess.run([binary, *args], cwd=work, env=child_env,
+                                  text=True, capture_output=True, timeout=20)
+
+        def response(path, credential=admin):
+            headers = {}
+            if credential:
+                headers['Authorization'] = 'Basic ' + base64.b64encode(
+                    credential.encode()).decode()
+            try:
+                result = urlopen(Request(upstream + path, headers=headers), timeout=2)
+            except HTTPError as error:
+                result = error
+            return result.status, result.read(), result.headers
+
+        def start(update_check='on', use_flag=False):
+            nonlocal server
+            server_env = dict(env, SSS_LISTEN='127.0.0.1', SSS_PORT=str(port),
+                              SSS_DATA_DIR=str(data), SSS_PUBLIC_URL=upstream,
+                              SSS_UPDATE_CHECK='on' if use_flag else update_check)
+            args = [binary, 'serve']
+            if use_flag:
+                args += ['--update-check', update_check]
+            server = subprocess.Popen(args, env=server_env,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for _ in range(200):
+                if server.poll() is not None:
+                    raise AssertionError('update-notice server exited during startup')
+                try:
+                    status, _, headers = response('/health')
+                    if status == 200 and (update_check == 'off'
+                                          or headers.get('X-SSS-Latest-Version') == latest):
+                        return
+                except OSError:
+                    pass
+                time.sleep(.05)
+            raise AssertionError('update-notice server readiness timed out')
+
+        def stop():
+            nonlocal server
+            if server and server.poll() is None:
+                server.terminate()
+                server.wait(timeout=10)
+            server = None
+
+        try:
+            start()
+            health_status, _, health_headers = response('/health')
+            api_status, status_body, api_headers = response('/api/status')
+            assert health_status == api_status == 200
+            assert health_headers.get('X-SSS-Version') == current
+            assert health_headers.get('X-SSS-Latest-Version') == latest
+            assert api_headers.get('X-SSS-Version') == current
+            assert api_headers.get('X-SSS-Latest-Version') == latest
+            update = json.loads(status_body)['update']
+            assert update['server_version'] == current
+            assert update['latest_version'] == latest
+            assert isinstance(update['checked_at'], int)
+            assert health_headers.get('X-SSS-Latest-Checked-At') == str(update['checked_at'])
+            assert api_headers.get('X-SSS-Latest-Checked-At') == str(update['checked_at'])
+
+            result = cli('list')
+            assert result.returncode == 0, result.stderr
+            payload = json.loads(result.stdout)
+            assert payload['info'] == [
+                {'code': 'UPDATE_AVAILABLE', 'target': 'cli',
+                 'current_version': current, 'latest_version': latest,
+                 'command': 'sss update'},
+                {'code': 'SERVER_UPDATE_AVAILABLE', 'target': 'server',
+                 'current_version': current, 'latest_version': latest,
+                 'message': 'Run `sss update` on the server host, then restart sss.'},
+            ]
+            assert result.stderr.splitlines() == [
+                f'sss: update available: cli {current} -> {latest} (run: sss update)',
+                f'sss: server update available: {current} -> {latest} '
+                '(run sss update on the server host, then restart sss)',
+            ]
+
+            server_doctor = cli('doctor')
+            assert server_doctor.returncode == 0, server_doctor.stderr
+            server_report = json.loads(server_doctor.stdout)
+            assert server_report['update'] == {
+                'cli': current, 'server': current, 'latest': latest,
+                'checked_at': update['checked_at'], 'source': 'server'}
+
+            quiet = cli('list', extra_env={'SSS_NO_UPDATE_NOTICE': '1'})
+            assert quiet.returncode == 0 and quiet.stderr == ''
+            assert 'info' not in json.loads(quiet.stdout)
+
+            failed = cli('info', '--project', 'missing')
+            assert failed.returncode != 0
+            assert 'update available' not in failed.stderr
+
+            created = cli('new', '--basic_auth_write', project_credential)
+            assert created.returncode == 0
+            project = json.loads(created.stdout)['id']
+            project_doctor = cli('--basic_auth', project_credential,
+                                 'doctor', '--project', project)
+            assert project_doctor.returncode == 0, project_doctor.stderr
+            project_update = json.loads(project_doctor.stdout)['update']
+            assert project_update == {
+                'cli': current, 'server': current, 'latest': latest,
+                'checked_at': update['checked_at'], 'source': 'server'}
+            (work / 'index.html').write_text('static')
+            published = cli('sync', '.', '--project', project)
+            assert published.returncode == 0, published.stderr
+            static_status, _, static_headers = response(f'/s/{project}/')
+            assert static_status == 200
+            assert 'X-SSS-Version' not in static_headers
+            assert 'X-SSS-Latest-Version' not in static_headers
+            assert 'X-SSS-Latest-Checked-At' not in static_headers
+
+            stop()
+            cache = root / '.cache' / 'sss' / 'update-check.json'
+            assert not cache.exists()
+            start('off', use_flag=True)
+            _, off_body, off_headers = response('/api/status')
+            assert off_headers.get('X-SSS-Version') == current
+            assert 'X-SSS-Latest-Version' not in off_headers
+            assert 'X-SSS-Latest-Checked-At' not in off_headers
+            off_update = json.loads(off_body)['update']
+            assert off_update == {'server_version': current, 'latest_version': None,
+                                  'checked_at': None}
+
+            first_doctor = cli('doctor')
+            assert first_doctor.returncode == 0, first_doctor.stderr
+            first_report = json.loads(first_doctor.stdout)
+            assert first_report['update'] == {
+                'cli': current, 'server': current, 'latest': latest,
+                'checked_at': first_report['update']['checked_at'], 'source': 'cli'}
+            assert isinstance(first_report['update']['checked_at'], int)
+            assert first_report['info'][0]['code'] == 'UPDATE_AVAILABLE'
+            second_doctor = cli('doctor')
+            assert second_doctor.returncode == 0, second_doctor.stderr
+            second_update = json.loads(second_doctor.stdout)['update']
+            assert second_update['source'] == 'cache'
+            assert second_update['checked_at'] == first_report['update']['checked_at']
+        finally:
+            stop()
+            release.shutdown()
+            release.server_close()
+
+    with tempfile.TemporaryDirectory(prefix='sss-update-failure-') as tmp:
+        root = Path(tmp)
+        work = root / 'work'
+        work.mkdir()
+        release, release_url = release_redirect(status=503)
+        port = free_port()
+        upstream = f'http://127.0.0.1:{port}'
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith('SSS_')}
+        env.update(HOME=str(root), XDG_CACHE_HOME=str(root / '.cache'), SSS_UPSTREAM=upstream,
+                   SSS_RELEASE_URL=release_url, SSS_UPDATE_CHECK='on')
+        server = subprocess.Popen([binary, 'serve', '--listen', '127.0.0.1',
+                                   '--port', str(port), '--data-dir', str(root / 'data')],
+                                  env=env, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(200):
+                if server.poll() is not None:
+                    raise AssertionError('failure-test server exited during startup')
+                try:
+                    health = urlopen(upstream + '/health', timeout=1)
+                    headers = health.headers
+                    status = health.status
+                    if status == 200 and 'X-SSS-Version' in headers:
+                        break
+                except OSError:
+                    pass
+                time.sleep(.05)
+            else:
+                raise AssertionError('failure-test server readiness timed out')
+            update = json.loads(urlopen(upstream + '/api/status', timeout=2).read())['update']
+            assert update['latest_version'] is None and update['checked_at'] is None
+            assert 'X-SSS-Latest-Version' not in headers
+            assert 'X-SSS-Latest-Checked-At' not in headers
+            failed_lookup = subprocess.run([binary, 'list'], cwd=work, env=env,
+                text=True, capture_output=True, timeout=20)
+            assert failed_lookup.returncode == 0, failed_lookup.stderr
+            assert 'info' not in json.loads(failed_lookup.stdout)
+            assert 'update available' not in failed_lookup.stderr
+        finally:
+            if server.poll() is None:
+                server.terminate()
+                server.wait(timeout=10)
+            release.shutdown()
+            release.server_close()
+
+
 if __name__ == '__main__':
     assert subprocess.check_output([BINARY, '--version'], text=True).startswith('sss ')
+    exercise_update_notices(BINARY)
     exercise(None)
     exercise('admin:shared-password')
     exercise_request_timeout()
