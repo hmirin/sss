@@ -4,7 +4,7 @@ All client commands return JSON. No client configuration file or login step is r
 
 ## Update Notices
 
-After a successful server-contacting command, sss compares the CLI and server versions with the latest stable release. Notices appear in a top-level `info` array in JSON and as one line per notice on stderr. Failed commands do not include notices. `SSS_NO_UPDATE_NOTICE=1` suppresses CLI checks and notices. The CLI first uses `X-SSS-Latest-Version` from the server, then a six-hour cache at `~/.cache/sss/update-check.json`, and checks the release redirect itself when neither is available.
+After a successful server-contacting command, sss compares the CLI and server versions with the latest stable release. Notices appear in a top-level `info` array in JSON and as one line per notice on stderr. Failed commands do not include notices. `SSS_NO_UPDATE_NOTICE=1` suppresses CLI checks and notices. The CLI first uses `X-SSS-Latest-Version` from the server, then a six-hour cache at `~/.cache/sss/update-check.json`, and checks the release redirect itself when neither is available. After a failed check it waits an hour before trying again, and keeps using the last known release in the meantime; lookup failures never change a command's result.
 
 The server checks at startup and every six hours. Use `sss serve --update-check off` or `SSS_UPDATE_CHECK=off` to disable its checks and both release-check headers; the default is on. Set `SSS_RELEASE_URL` to a release redirect URL for a testing or mirror setup. It defaults to `https://github.com/hmirin/sss/releases/latest`; plain HTTP is accepted only for loopback hosts.
 

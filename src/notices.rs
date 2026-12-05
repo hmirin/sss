@@ -12,6 +12,7 @@ use std::{
 
 pub const DEFAULT_RELEASE_URL: &str = "https://github.com/hmirin/sss/releases/latest";
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const FAILURE_BACKOFF: Duration = Duration::from_secs(60 * 60);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug)]
@@ -21,10 +22,35 @@ pub struct LatestVersion {
     pub source: &'static str,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct CacheEntry {
-    latest_version: String,
-    checked_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed_at: Option<i64>,
+}
+
+fn within(now: i64, at: Option<i64>, window: Duration) -> bool {
+    at.and_then(|at| now.checked_sub(at))
+        .is_some_and(|age| (0..=window.as_secs() as i64).contains(&age))
+}
+
+// A fresh result, or a recent failed lookup, avoids another network wait on
+// every command while offline.
+fn skip_lookup(entry: &CacheEntry, now: i64) -> bool {
+    within(now, entry.checked_at, CHECK_INTERVAL) || within(now, entry.failed_at, FAILURE_BACKOFF)
+}
+
+impl CacheEntry {
+    fn cached(&self) -> Option<LatestVersion> {
+        Some(LatestVersion {
+            version: parse_stable_version(self.latest_version.as_deref()?)?,
+            checked_at: self.checked_at,
+            source: "cache",
+        })
+    }
 }
 
 pub fn release_url() -> Result<String> {
@@ -121,30 +147,18 @@ pub fn parse_stable_version(value: &str) -> Option<Version> {
     version.pre.is_empty().then_some(version)
 }
 
-fn read_fresh_cache(path: &Path, now: i64) -> Option<LatestVersion> {
-    let entry: CacheEntry = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-    let age = now.checked_sub(entry.checked_at)?;
-    if !(0..=CHECK_INTERVAL.as_secs() as i64).contains(&age) {
-        return None;
-    }
-    Some(LatestVersion {
-        version: parse_stable_version(&entry.latest_version)?,
-        checked_at: Some(entry.checked_at),
-        source: "cache",
-    })
+fn read_cache(path: &Path) -> CacheEntry {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 
-fn write_cache(path: &Path, version: &Version, checked_at: i64) -> Result<()> {
+fn write_cache(path: &Path, entry: &CacheEntry) -> Result<()> {
     let parent = path.parent().context("cache path has no parent")?;
     fs::create_dir_all(parent)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(
-        &mut file,
-        &CacheEntry {
-            latest_version: version.to_string(),
-            checked_at,
-        },
-    )?;
+    serde_json::to_writer(&mut file, entry)?;
     file.write_all(b"\n")?;
     file.persist(path).map_err(|error| error.error)?;
     Ok(())
@@ -164,14 +178,38 @@ pub async fn resolve_latest(
 
     let now = now_unix_seconds();
     let path = cache_path();
-    if let Some(cached) = path.as_deref().and_then(|path| read_fresh_cache(path, now)) {
-        return Some(cached);
+    let entry = path.as_deref().map(read_cache).unwrap_or_default();
+    let previous = entry.cached();
+    if skip_lookup(&entry, now) {
+        return previous;
     }
 
-    let version = lookup_latest(&release_url().ok()?).await.ok()?;
+    let lookup = match release_url() {
+        Ok(url) => lookup_latest(&url).await,
+        Err(error) => Err(error),
+    };
     let checked_at = now_unix_seconds();
+    let Ok(version) = lookup else {
+        if let Some(path) = path {
+            let _ = write_cache(
+                &path,
+                &CacheEntry {
+                    failed_at: Some(checked_at),
+                    ..entry
+                },
+            );
+        }
+        return previous;
+    };
     if let Some(path) = path {
-        let _ = write_cache(&path, &version, checked_at);
+        let _ = write_cache(
+            &path,
+            &CacheEntry {
+                latest_version: Some(version.to_string()),
+                checked_at: Some(checked_at),
+                failed_at: None,
+            },
+        );
     }
     Some(LatestVersion {
         version,
@@ -341,13 +379,35 @@ mod tests {
     fn cache_freshness_uses_success_time_and_six_hour_window() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("update-check.json");
-        write_cache(&path, &version("1.2.3"), 10_000).unwrap();
-        assert_eq!(read_fresh_cache(&path, 10_000).unwrap().source, "cache");
-        assert_eq!(
-            read_fresh_cache(&path, 10_000 + 21_600).unwrap().checked_at,
-            Some(10_000)
-        );
-        assert!(read_fresh_cache(&path, 10_000 + 21_601).is_none());
-        assert!(read_fresh_cache(&path, 9_999).is_none());
+        let fresh = CacheEntry {
+            latest_version: Some("1.2.3".into()),
+            checked_at: Some(10_000),
+            failed_at: None,
+        };
+        write_cache(&path, &fresh).unwrap();
+        let entry = read_cache(&path);
+        assert_eq!(entry.cached().unwrap().source, "cache");
+        assert_eq!(entry.cached().unwrap().checked_at, Some(10_000));
+        assert!(skip_lookup(&entry, 10_000));
+        assert!(skip_lookup(&entry, 10_000 + 21_600));
+        assert!(!skip_lookup(&entry, 10_000 + 21_601));
+        assert!(!skip_lookup(&entry, 9_999));
+    }
+
+    #[test]
+    fn failed_lookup_backs_off_for_an_hour_and_keeps_the_last_version() {
+        let entry = CacheEntry {
+            latest_version: Some("1.2.3".into()),
+            checked_at: Some(0),
+            failed_at: Some(50_000),
+        };
+        assert!(skip_lookup(&entry, 50_000 + 3_600));
+        assert!(!skip_lookup(&entry, 50_000 + 3_601));
+        assert_eq!(entry.cached().unwrap().version, version("1.2.3"));
+        assert!(CacheEntry::default().cached().is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-check.json");
+        fs::write(&path, r#"{"latest_version":"1.0.0","checked_at":7}"#).unwrap();
+        assert_eq!(read_cache(&path).checked_at, Some(7));
     }
 }
