@@ -223,9 +223,6 @@ fn project(s: &Store, p: &str) -> std::result::Result<Project, ApiError> {
             expiry_row,
         )
         .optional()?;
-    if expiry.is_some_and(|e| e.expires_at <= crate::expiry::now()) {
-        return Err(missing());
-    }
     let row =
         s.db.query_row(
             "SELECT closed_at,name,revision,current,next,auth,max_storage,on_expire,comments,next_comment FROM projects WHERE id=?1",
@@ -247,7 +244,9 @@ fn project(s: &Store, p: &str) -> std::result::Result<Project, ApiError> {
         )
         .optional()?
         .ok_or_else(missing)?;
-    if row.0.is_some() {
+    if ProjectState::at(row.0, expiry.map(|e| e.expires_at), crate::expiry::now())
+        != ProjectState::Open
+    {
         return Err(missing());
     }
     Ok(Project {
@@ -396,6 +395,26 @@ async fn new_project(
 struct ProjectListQuery {
     closed: Option<bool>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ProjectState {
+    Open,
+    Closed,
+    Expired,
+}
+
+impl ProjectState {
+    fn at(closed_at: Option<i64>, expires_at: Option<i64>, now: i64) -> Self {
+        if expires_at.is_some_and(|at| at <= now) {
+            Self::Expired
+        } else if closed_at.is_some() {
+            Self::Closed
+        } else {
+            Self::Open
+        }
+    }
+}
+
 async fn list_projects(
     State(state): State<Shared>,
     h: HeaderMap,
@@ -403,25 +422,25 @@ async fn list_projects(
 ) -> ApiResult {
     let s = state.lock().unwrap();
     auth(&s, &h, None, "admin")?;
-    let now = crate::expiry::now();
-    if query.closed == Some(true) {
+    project_list(&s, query.closed == Some(true), crate::expiry::now())
+}
+
+fn project_list(s: &Store, closed: bool, now: i64) -> ApiResult {
+    if closed {
         let mut q = s
             .db
             .prepare("SELECT projects.id,projects.name,projects.current,projects.closed_at,expiry.lifetime,expiry.expires_at,projects.on_expire,projects.comments FROM projects LEFT JOIN expiry ON expiry.project=projects.id WHERE (projects.closed_at IS NOT NULL OR expiry.expires_at <= ?1) AND (expiry.expires_at IS NULL OR expiry.expires_at > ?1 OR projects.on_expire='retain') ORDER BY projects.id")?;
         let rows = q
             .query_map([now], |r| {
                 let expires_at: Option<i64> = r.get(5)?;
-                let state = if expires_at.is_some_and(|at| at <= now) {
-                    "expired"
-                } else {
-                    "closed"
-                };
+                let closed_at = r.get(3)?;
+                let state = ProjectState::at(closed_at, expires_at, now);
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
                     "name": r.get::<_, String>(1)?,
                     "version": r.get::<_, u64>(2)?,
                     "state": state,
-                    "closed_at": r.get::<_, Option<i64>>(3)?,
+                    "closed_at": closed_at,
                     "expires_in_seconds": r.get::<_, Option<i64>>(4)?,
                     "expires_at": expires_at,
                     "on_expire": r.get::<_, ExpiryAction>(6)?,
@@ -465,14 +484,14 @@ async fn close_project(
         )
         .optional()?;
     let (closed_at, expires_at) = row.ok_or_else(missing)?;
-    if expires_at.is_some_and(|at| at <= crate::expiry::now()) {
+    let now = crate::expiry::now();
+    if ProjectState::at(closed_at, expires_at, now) == ProjectState::Expired {
         return Err(missing());
     }
     let changed = closed_at.is_none();
     let closed_at = match closed_at {
         Some(value) => value,
         None => {
-            let now = crate::expiry::now();
             s.db.execute(
                 "UPDATE projects SET closed_at=?1 WHERE id=?2",
                 params![now, p],
@@ -541,14 +560,14 @@ async fn resume_project(
         expires_at: old_expires_at,
     } = row.ok_or_else(missing)?;
     let now = crate::expiry::now();
-    let expired = old_expires_at.is_some_and(|at| at <= now);
-    if expired && matches!(on_expire, ExpiryAction::Delete) {
+    let state = ProjectState::at(closed_at, old_expires_at, now);
+    if state == ProjectState::Expired && matches!(on_expire, ExpiryAction::Delete) {
         return Err(ApiError(
             StatusCode::CONFLICT,
             "project expired with on_expire=delete and cannot be resumed".into(),
         ));
     }
-    let changed = closed_at.is_some() || expired;
+    let changed = state != ProjectState::Open;
     let (lifetime, expires_at) = if changed {
         let lifetime = requested_lifetime.unwrap_or(old_lifetime);
         let expires_at = lifetime
@@ -1610,10 +1629,14 @@ async fn snapshot_file(
         .into_response())
 }
 fn purge_expired(s: &mut Store) -> Result<()> {
+    purge_expired_at(s, crate::expiry::now())
+}
+
+fn purge_expired_at(s: &mut Store, now: i64) -> Result<()> {
     let mut q =
         s.db.prepare("SELECT project FROM expiry JOIN projects ON projects.id=expiry.project WHERE expires_at <= ?1 AND on_expire=?2")?;
     let ids = q
-        .query_map(params![crate::expiry::now(), ExpiryAction::Delete], |r| {
+        .query_map(params![now, ExpiryAction::Delete], |r| {
             r.get::<_, String>(0)
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -2057,6 +2080,73 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_lists_and_purge_match_lifecycle_at_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path(), "http://localhost", None).unwrap();
+        let now = 100;
+        let mut expected_open = Vec::new();
+        let mut expected_closed = Vec::new();
+        let mut expected_kept = Vec::new();
+        let mut id = 0;
+        for closed_at in [None, Some(50)] {
+            for expires_at in [None, Some(99), Some(100), Some(101)] {
+                for action in [ExpiryAction::Delete, ExpiryAction::Retain] {
+                    id += 1;
+                    let key = format!("p{id:02}");
+                    store.db.execute("INSERT INTO projects(id,name,revision,auth,closed_at,on_expire) VALUES(?1,'test','rev','{}',?2,?3)", params![key, closed_at, action]).unwrap();
+                    if let Some(at) = expires_at {
+                        store
+                            .db
+                            .execute("INSERT INTO expiry VALUES(?1,10,?2)", params![key, at])
+                            .unwrap();
+                    }
+                    let state = ProjectState::at(closed_at, expires_at, now);
+                    if state == ProjectState::Expired && matches!(action, ExpiryAction::Delete) {
+                        continue;
+                    }
+                    expected_kept.push(key.clone());
+                    if state == ProjectState::Open {
+                        expected_open.push(json!(key));
+                    } else {
+                        expected_closed.push(json!([key, state]));
+                    }
+                }
+            }
+        }
+        let open = project_list(&store, false, now).unwrap().0;
+        let closed = project_list(&store, true, now).unwrap().0;
+        assert_eq!(
+            open["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["id"].clone())
+                .collect::<Vec<_>>(),
+            expected_open
+        );
+        assert_eq!(
+            closed["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| json!([row["id"], row["state"]]))
+                .collect::<Vec<_>>(),
+            expected_closed
+        );
+        purge_expired_at(&mut store, now).unwrap();
+        let mut query = store
+            .db
+            .prepare("SELECT id FROM projects ORDER BY id")
+            .unwrap();
+        let kept = query
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(kept, expected_kept);
+    }
 
     #[test]
     fn storage_sizes_reject_zero_and_overflow() {
