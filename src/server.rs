@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use axum::{
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, Extension, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
@@ -40,8 +40,17 @@ struct Store {
     quota_used: u64,
     project_quota_used: BTreeMap<String, u64>,
     quota_poisoned: bool,
+    update_check_enabled: bool,
+    latest_version: Option<String>,
+    latest_checked_at: Option<i64>,
 }
 type Shared = Arc<Mutex<Store>>;
+#[derive(Clone)]
+struct UpdateSnapshot {
+    check_enabled: bool,
+    latest_version: Option<String>,
+    checked_at: Option<i64>,
+}
 #[derive(Debug)]
 struct ApiError(StatusCode, String);
 impl IntoResponse for ApiError {
@@ -159,6 +168,9 @@ fn open(root: &FsPath, url: &str, credential: Option<&str>) -> Result<Store> {
         quota_used: 0,
         project_quota_used: BTreeMap::new(),
         quota_poisoned: false,
+        update_check_enabled: true,
+        latest_version: None,
+        latest_checked_at: None,
     })
 }
 #[derive(Clone, Copy)]
@@ -1607,11 +1619,15 @@ async fn info(State(state): State<Shared>, Path(p): Path<String>, h: HeaderMap) 
     result["auth"] = json!({"view":access_summary(&row.access.view,s.admin.is_some()),"write":access_summary(&row.access.write,s.admin.is_some())});
     Ok(Json(result))
 }
-async fn status(State(state): State<Shared>, h: HeaderMap) -> ApiResult {
+async fn status(
+    State(state): State<Shared>,
+    Extension(update): Extension<UpdateSnapshot>,
+    h: HeaderMap,
+) -> ApiResult {
     let s = state.lock().unwrap();
     auth(&s, &h, None, "admin")?;
     Ok(Json(
-        json!({"version":env!("CARGO_PKG_VERSION"),"authentication_required":s.admin.is_some(),"default_expires_in_seconds":s.default_lifetime,"default_view_auth":s.default_view_auth,"max_total_storage_bytes":s.max_total_storage,"quota_used_bytes":s.quota_used,"default_on_expire":s.default_on_expire}),
+        json!({"version":env!("CARGO_PKG_VERSION"),"authentication_required":s.admin.is_some(),"default_expires_in_seconds":s.default_lifetime,"default_view_auth":s.default_view_auth,"max_total_storage_bytes":s.max_total_storage,"quota_used_bytes":s.quota_used,"default_on_expire":s.default_on_expire,"update":{"server_version":env!("CARGO_PKG_VERSION"),"latest_version":if update.check_enabled {update.latest_version} else {None},"checked_at":if update.check_enabled {update.checked_at} else {None}}}),
     ))
 }
 async fn snapshot_file(
@@ -1869,6 +1885,7 @@ pub struct ServeOptions<'a> {
     pub default_view_auth: DefaultViewAuth,
     pub request_timeout: std::time::Duration,
     pub max_total_storage: &'a str,
+    pub update_check: bool,
 }
 
 pub async fn serve(
@@ -1884,6 +1901,7 @@ pub async fn serve(
         default_view_auth,
         request_timeout,
         max_total_storage,
+        update_check,
     } = options;
     if request_timeout.is_zero() {
         bail!("request timeout must be positive")
@@ -1913,6 +1931,7 @@ pub async fn serve(
     store.default_on_expire = default_on_expire;
     store.default_view_auth = default_view_auth;
     store.max_total_storage = storage_size(max_total_storage)?;
+    store.update_check_enabled = update_check;
     purge_expired(&mut store)?;
     // Only remove uncommitted or deleted versions; retained snapshots survive restarts.
     for entry in fs::read_dir(root.join("projects"))? {
@@ -1956,6 +1975,26 @@ pub async fn serve(
             }
         }
     });
+    let update_check_task = if update_check {
+        let update_state = state.clone();
+        crate::notices::release_url().ok().map(|release_url| {
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(crate::notices::CHECK_INTERVAL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    interval.tick().await;
+                    if let Ok(version) = crate::notices::lookup_latest(&release_url).await {
+                        if let Ok(mut store) = update_state.lock() {
+                            store.latest_version = Some(version.to_string());
+                            store.latest_checked_at = Some(crate::notices::now_unix_seconds());
+                        }
+                    }
+                }
+            })
+        })
+    } else {
+        None
+    };
     let permits = Arc::new(tokio::sync::Semaphore::new(2));
     let app = Router::new()
         .route(
@@ -2015,15 +2054,61 @@ pub async fn serve(
                 }
             },
         ))
+        .layer(axum::middleware::from_fn({
+            let update_state = state.clone();
+            move |mut request: axum::extract::Request, next: axum::middleware::Next| {
+                let update_state = update_state.clone();
+                async move {
+                    let path = request.uri().path().to_owned();
+                    let update_path = path == "/health" || path.starts_with("/api/");
+                    let snapshot = if update_path {
+                        update_state.lock().ok().map(|store| UpdateSnapshot {
+                            check_enabled: store.update_check_enabled,
+                            latest_version: store.latest_version.clone(),
+                            checked_at: store.latest_checked_at,
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(snapshot) = &snapshot {
+                        request.extensions_mut().insert(snapshot.clone());
+                    }
+                    let mut response = next.run(request).await;
+                    if let Some(snapshot) = snapshot {
+                        response
+                            .headers_mut()
+                            .insert("x-sss-version", env!("CARGO_PKG_VERSION").parse().unwrap());
+                        if snapshot.check_enabled {
+                            if let (Some(version), Some(checked_at)) =
+                                (&snapshot.latest_version, snapshot.checked_at)
+                            {
+                                if let Ok(value) = version.parse() {
+                                    response.headers_mut().insert("x-sss-latest-version", value);
+                                    response.headers_mut().insert(
+                                        "x-sss-latest-checked-at",
+                                        checked_at.to_string().parse().unwrap(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    response
+                }
+            }
+        }))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     eprintln!("sss listening on {}", listener.local_addr()?);
-    axum::serve(listener, app)
+    let served = axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
-        .await?;
+        .await;
     janitor.abort();
+    if let Some(task) = update_check_task {
+        task.abort();
+    }
+    served?;
     Ok(())
 }
 

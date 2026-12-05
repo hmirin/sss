@@ -3,19 +3,99 @@ use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use reqwest::Method;
+use semver::Version;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
+    sync::Mutex,
 };
+
+#[derive(Clone, Default)]
+struct ServerVersions {
+    server: Option<Version>,
+    latest: Option<String>,
+    latest_checked_at: Option<i64>,
+}
+
 struct Client {
     http: reqwest::Client,
     upstream: String,
     credential: Option<String>,
+    versions: Mutex<ServerVersions>,
 }
 impl Client {
+    fn record_response(&self, headers: &reqwest::header::HeaderMap, body: Option<&Value>) {
+        let Ok(mut versions) = self.versions.lock() else {
+            return;
+        };
+        if let Some(version) = headers
+            .get("x-sss-version")
+            .and_then(|value| value.to_str().ok())
+            .and_then(crate::notices::parse_stable_version)
+        {
+            versions.server = Some(version);
+        }
+        if let Some(version) = headers
+            .get("x-sss-latest-version")
+            .and_then(|value| value.to_str().ok())
+        {
+            versions.latest = Some(version.to_owned());
+        }
+        let checked_at = headers
+            .get("x-sss-latest-checked-at")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|value| *value >= 0)
+            .or_else(|| {
+                body.and_then(|value| value.pointer("/update/checked_at"))
+                    .and_then(Value::as_i64)
+            });
+        if let Some(checked_at) = checked_at {
+            versions.latest_checked_at = Some(checked_at);
+        }
+    }
+
+    fn version_snapshot(&self) -> ServerVersions {
+        self.versions
+            .lock()
+            .map(|versions| versions.clone())
+            .unwrap_or_default()
+    }
+
+    async fn latest(&self, check_locally: bool) -> Option<crate::notices::LatestVersion> {
+        let versions = self.version_snapshot();
+        if check_locally {
+            crate::notices::resolve_latest(versions.latest.as_deref(), versions.latest_checked_at)
+                .await
+        } else {
+            versions
+                .latest
+                .as_deref()
+                .and_then(crate::notices::parse_stable_version)
+                .map(|version| crate::notices::LatestVersion {
+                    version,
+                    checked_at: versions.latest_checked_at,
+                    source: "server",
+                })
+        }
+    }
+
+    async fn notices(&self) -> Vec<Value> {
+        if !crate::notices::notices_enabled() {
+            return Vec::new();
+        }
+        let versions = self.version_snapshot();
+        let latest = self.latest(true).await;
+        crate::notices::build_notices(
+            &crate::notices::current_version(),
+            versions.server.as_ref(),
+            latest.as_ref().map(|value| &value.version),
+        )
+    }
+
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
         let mut req = self
             .http
@@ -29,11 +109,15 @@ impl Client {
         }
         let resp = req.send().await.context("request failed")?;
         let status = resp.status();
+        let headers = resp.headers().clone();
         let body = resp.text().await?;
         if !status.is_success() {
+            self.record_response(&headers, None);
             bail!("server returned {status}: {body}")
         }
-        Ok(serde_json::from_str(&body)?)
+        let body: Value = serde_json::from_str(&body)?;
+        self.record_response(&headers, Some(&body));
+        Ok(body)
     }
 }
 fn project_body(args: &ProjectArgs) -> Result<Value> {
@@ -243,6 +327,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
             .build()?,
         upstream: cli.upstream.trim_end_matches('/').into(),
         credential: cli.basic_auth.clone(),
+        versions: Mutex::default(),
     };
     let project = cli.project.as_deref();
     if let Some(p) = project {
@@ -418,7 +503,9 @@ pub async fn run(cli: &Cli) -> Result<()> {
         }
         _ => unreachable!(),
     };
-    println!("{}", serde_json::to_string_pretty(&result)?);
+    let mut result = result;
+    crate::notices::add_info(&mut result, client.notices().await);
+    println!("{result}");
     Ok(())
 }
 async fn publish(
@@ -499,6 +586,23 @@ async fn doctor(c: &Client, project: Option<&str>) -> Result<()> {
         };
     }
     report["ok"] = json!(reachable && authorized);
+    let server_versions = c.version_snapshot();
+    let command_succeeded = reachable && authorized;
+    let notices_enabled = crate::notices::notices_enabled();
+    let latest = c.latest(command_succeeded && notices_enabled).await;
+    report["update"] = crate::notices::doctor_update(
+        &crate::notices::current_version(),
+        server_versions.server.as_ref(),
+        latest.as_ref(),
+    );
+    if command_succeeded && notices_enabled {
+        let notices = crate::notices::build_notices(
+            &crate::notices::current_version(),
+            server_versions.server.as_ref(),
+            latest.as_ref().map(|value| &value.version),
+        );
+        crate::notices::add_info(&mut report, notices);
+    }
     println!("{}", serde_json::to_string_pretty(&report)?);
     if !reachable || !authorized {
         bail!("doctor found a connection or access problem; see checks");
@@ -508,7 +612,9 @@ async fn doctor(c: &Client, project: Option<&str>) -> Result<()> {
 
 async fn watch_directory(c: &Client, p: &str, dir: &Path) -> Result<()> {
     let initial = collect(dir, &[], true)?;
-    println!("{}", publish(c, p, initial.clone(), true, false).await?);
+    let mut result = publish(c, p, initial.clone(), true, false).await?;
+    crate::notices::add_info(&mut result, c.notices().await);
+    println!("{}", serde_json::to_string_pretty(&result)?);
     eprintln!(
         "watching {}; publishing after changes settle (Ctrl-C to stop)",
         dir.display()
