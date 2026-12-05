@@ -56,6 +56,8 @@ Binaries without format 5 support refuse the upgraded store before cleanup. Keep
 
 Use `sss update` as the owner of the binary, or replace it with a verified release artifact, then restart the service. A successful binary update does not restart the server. Rebuild and replace a container image instead of self-updating inside a container.
 
+The server checks for a stable release at startup and every six hours without delaying requests. Set `SSS_UPDATE_CHECK=off` or pass `--update-check off` to disable it; the default is on. `SSS_RELEASE_URL` can point to a testing or mirror redirect endpoint; its default is `https://github.com/hmirin/sss/releases/latest`. Plain HTTP is allowed only for loopback hosts.
+
 ## Release Contract
 
 `.github/workflows/release.yml` builds macOS arm64/x86_64 and Linux arm64/x86_64 GNU and musl targets. Tag `v<VERSION>` must match Cargo.toml. Each archive contains `sss` and is named `sss-v<VERSION>-<target>.tar.gz`. A signed `sss-v<VERSION>-checksums.txt` manifest and its `.sigstore.json` bundle bind archive digests to the repository's release workflow. The updater pins the repository identity and exact tag.

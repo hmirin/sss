@@ -1,6 +1,7 @@
 mod auth;
 mod client;
 mod expiry;
+mod notices;
 mod server;
 mod update;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -67,6 +68,9 @@ pub enum Command {
         /// Maximum charged storage across all projects.
         #[arg(long, env = "SSS_MAX_TOTAL_STORAGE", default_value = "10GiB")]
         max_total_storage: String,
+        /// Check the latest stable release for update notices.
+        #[arg(long, env = "SSS_UPDATE_CHECK", value_enum, default_value = "on")]
+        update_check: CommentSetting,
     },
     /// Create a project. Does not change the working directory or save credentials.
     New(ProjectArgs),
@@ -204,6 +208,7 @@ async fn main() {
             default_on_expire,
             request_timeout_seconds,
             max_total_storage,
+            update_check,
         }) => match data_dir.clone().map(Ok).unwrap_or_else(default_data_dir) {
             Ok(root) => {
                 let url = public_url
@@ -220,6 +225,7 @@ async fn main() {
                         default_view_auth: *default_view_auth,
                         request_timeout: std::time::Duration::from_secs(*request_timeout_seconds),
                         max_total_storage,
+                        update_check: update_check.enabled(),
                     },
                 )
                 .await

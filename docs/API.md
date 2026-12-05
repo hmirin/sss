@@ -27,6 +27,18 @@ Shared server credentials authorize administration and access to active projects
 | GET, POST | `/s/{id}/_sss/comments` | List all comments; create a comment | View |
 | PATCH, DELETE | `/s/{id}/_sss/comments/{n}` | Update or delete one comment | View |
 
+## Version Headers and Update Status
+
+Responses from `/api/*` and `/health` include `X-SSS-Version`. When the server has a successful stable-release check result, they also include `X-SSS-Latest-Version` and `X-SSS-Latest-Checked-At`; the latter is the check time as Unix seconds. The two release-check headers are sent together. These headers are not added to `/s/...` responses. `GET /api/status` adds:
+
+```json
+{"update":{"server_version":"0.3.0","latest_version":"0.4.0","checked_at":1796428800}}
+```
+
+`checked_at` is the Unix-second time of the last successful check. `latest_version` and `checked_at` are `null` until a check succeeds, and remain at the last successful result when a later check fails. With server update checking disabled, both are `null`.
+
+The server checks at startup and every six hours in the background. `--update-check on|off` or `SSS_UPDATE_CHECK` controls it; the default is `on`. When disabled, neither release-check header is sent.
+
 A new project has no published version (`current` / `version` is 0). Its site returns 404 until first publication.
 
 ## Publish a Snapshot

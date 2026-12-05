@@ -122,6 +122,8 @@ These are shared administration operations when the server has a shared credenti
 
 When asked to update sss, run `sss update`. Use `sss update --check` for a read-only check. The updater verifies the signed release and replaces the binary, then refreshes registered, unmodified skills. It reports modified skills that it preserved. Read the new `sss --skill` output after updating. A running server requires a separate restart to use the new binary.
 
+If command JSON contains `info` with code `UPDATE_AVAILABLE` or `SERVER_UPDATE_AVAILABLE`, show the current and latest versions and ask the user before updating. Never update automatically. Set `SSS_NO_UPDATE_NOTICE=1` to suppress CLI update notices.
+
 ## Server Configuration
 
 `sss serve` defaults to `127.0.0.1:8080` and stores data in `~/.sss`.
@@ -132,10 +134,13 @@ When asked to update sss, run `sss update`. Use `sss update --check` for a read-
 | `--port` | `SSS_PORT` |
 | `--data-dir` | `SSS_DATA_DIR` |
 | `--public-url` | `SSS_PUBLIC_URL` |
+| `--update-check on\|off` | `SSS_UPDATE_CHECK` |
 
 Set `SSS_BASIC_AUTH` on the server for shared authentication. If it is unset, creation, global listing, and project settings changes are unauthenticated even if a project has its own password.
 
 Use the deployment's external URL as `--public-url`. Preserve the data directory across restarts. Configure persistent hosting or external network access only when the task calls for it.
+
+The server checks for a stable release at startup and every six hours by default. `SSS_RELEASE_URL` can select a testing or mirror redirect URL; it defaults to `https://github.com/hmirin/sss/releases/latest`. Plain HTTP is allowed only for loopback hosts.
 
 ## Inspect, Compare, and Diagnose
 

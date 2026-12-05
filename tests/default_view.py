@@ -23,6 +23,7 @@ def exercise_default_view(binary):
         origin = f'http://127.0.0.1:{port}'
         env = {k: v for k, v in os.environ.items() if not k.startswith('SSS_')}
         env.update(HOME=str(root), SSS_UPSTREAM=origin)
+        env.update(SSS_UPDATE_CHECK='off', SSS_NO_UPDATE_NOTICE='1')
         admin = 'admin:disposable-secret'
         reader = 'reader:disposable-view-secret'
         server = None
