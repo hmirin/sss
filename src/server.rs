@@ -115,38 +115,31 @@ fn open(root: &FsPath, url: &str, credential: Option<&str>) -> Result<Store> {
     }
     let mut db = Connection::open(root.join("sss.db"))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let exists: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects')",
-        [],
-        |r| r.get(0),
-    )?;
-    if (exists && !matches!(version, 2..=6)) || (!exists && version != 0) {
-        bail!(
-            "unsupported data format; expected format 2, 3, 4, 5, or 6 (existing data was not migrated)"
-        )
+    let valid: bool = match version {
+        0 => db.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_master)", [], |r| {
+            r.get(0)
+        })?,
+        6 => db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects')",
+            [],
+            |r| r.get(0),
+        )?,
+        _ => false,
+    };
+    if !valid {
+        bail!("unsupported data format {version}; expected format 6")
     }
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
-    let tx = db.transaction()?;
-    if exists && version == 2 {
-        tx.execute_batch("ALTER TABLE projects ADD COLUMN max_storage INTEGER NOT NULL DEFAULT 524288000 CHECK(max_storage>0);")?;
-    }
-    if exists && version < 4 {
-        tx.execute_batch("ALTER TABLE projects ADD COLUMN on_expire TEXT NOT NULL DEFAULT 'delete' CHECK(on_expire IN ('delete','retain'));")?;
-    }
-    if exists && version < 5 {
-        tx.execute_batch("ALTER TABLE projects ADD COLUMN comments INTEGER NOT NULL DEFAULT 0 CHECK(comments IN (0,1)); ALTER TABLE projects ADD COLUMN next_comment INTEGER NOT NULL DEFAULT 1;")?;
-    }
-    if exists && version < 6 {
-        tx.execute_batch("ALTER TABLE projects ADD COLUMN closed_at INTEGER;")?;
-    }
-    tx.execute_batch("CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,revision TEXT NOT NULL,current INTEGER NOT NULL DEFAULT 0,next INTEGER NOT NULL DEFAULT 1,auth TEXT NOT NULL,max_storage INTEGER NOT NULL DEFAULT 524288000 CHECK(max_storage>0),on_expire TEXT NOT NULL DEFAULT 'delete' CHECK(on_expire IN ('delete','retain')),comments INTEGER NOT NULL DEFAULT 0 CHECK(comments IN (0,1)),next_comment INTEGER NOT NULL DEFAULT 1,closed_at INTEGER);
-        CREATE TABLE IF NOT EXISTS versions(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,number INTEGER NOT NULL,PRIMARY KEY(project,number));
-        CREATE TABLE IF NOT EXISTS expiry(project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,lifetime INTEGER NOT NULL CHECK(lifetime>0),expires_at INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS comments(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,number INTEGER NOT NULL,version INTEGER NOT NULL,path TEXT NOT NULL,selector TEXT NOT NULL,element_text TEXT NOT NULL,element_html TEXT NOT NULL,selected_text TEXT,viewport_width INTEGER NOT NULL,viewport_height INTEGER NOT NULL,body TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('open','resolved')),fixed_in INTEGER,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(project,number));
-        CREATE INDEX IF NOT EXISTS expiry_time ON expiry(expires_at);
-        DROP TABLE IF EXISTS expirations;
+    if version == 0 {
+        let tx = db.transaction()?;
+        tx.execute_batch("CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,revision TEXT NOT NULL,current INTEGER NOT NULL DEFAULT 0,next INTEGER NOT NULL DEFAULT 1,auth TEXT NOT NULL,max_storage INTEGER NOT NULL DEFAULT 524288000 CHECK(max_storage>0),on_expire TEXT NOT NULL DEFAULT 'delete' CHECK(on_expire IN ('delete','retain')),comments INTEGER NOT NULL DEFAULT 0 CHECK(comments IN (0,1)),next_comment INTEGER NOT NULL DEFAULT 1,closed_at INTEGER);
+        CREATE TABLE versions(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,number INTEGER NOT NULL,PRIMARY KEY(project,number));
+        CREATE TABLE expiry(project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,lifetime INTEGER NOT NULL CHECK(lifetime>0),expires_at INTEGER NOT NULL);
+        CREATE TABLE comments(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,number INTEGER NOT NULL,version INTEGER NOT NULL,path TEXT NOT NULL,selector TEXT NOT NULL,element_text TEXT NOT NULL,element_html TEXT NOT NULL,selected_text TEXT,viewport_width INTEGER NOT NULL,viewport_height INTEGER NOT NULL,body TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('open','resolved')),fixed_in INTEGER,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(project,number));
+        CREATE INDEX expiry_time ON expiry(expires_at);
         PRAGMA user_version=6;")?;
-    tx.commit()?;
+        tx.commit()?;
+    }
     let admin = credential
         .map(|v| {
             let (u, p) = crate::auth::split(v)?;
@@ -2158,190 +2151,24 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_existing_projects_without_deleting_versions() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Connection::open(dir.path().join("sss.db")).unwrap();
-        db.execute_batch("CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,revision TEXT NOT NULL,current INTEGER NOT NULL DEFAULT 0,next INTEGER NOT NULL DEFAULT 1,auth TEXT NOT NULL); CREATE TABLE versions(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,number INTEGER NOT NULL,PRIMARY KEY(project,number)); PRAGMA user_version=2;").unwrap();
-        db.execute(
-            "INSERT INTO projects(id,name,revision,current,next,auth) VALUES('abc','existing','rev',1,2,?1)",
-            [serde_json::to_string(&Access::default().store().unwrap()).unwrap()],
-        )
-        .unwrap();
-        db.execute("INSERT INTO versions(project,number) VALUES('abc',1)", [])
-            .unwrap();
-        drop(db);
-
-        let store = open(dir.path(), "http://localhost:8080", None).unwrap();
-        assert_eq!(
-            project(&store, "abc").unwrap().max_storage,
-            500 * 1024 * 1024
-        );
-        assert_eq!(
-            store
-                .db
-                .query_row("SELECT count(*) FROM versions", [], |r| r.get::<_, u64>(0))
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            store
-                .db
-                .query_row("PRAGMA user_version", [], |r| r.get::<_, u64>(0))
-                .unwrap(),
-            6
-        );
-    }
-
-    #[test]
-    fn upgrades_format_four_projects_with_existing_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Connection::open(dir.path().join("sss.db")).unwrap();
-        db.execute_batch("CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,revision TEXT NOT NULL,current INTEGER NOT NULL DEFAULT 0,next INTEGER NOT NULL DEFAULT 1,auth TEXT NOT NULL,max_storage INTEGER NOT NULL DEFAULT 524288000 CHECK(max_storage>0),on_expire TEXT NOT NULL DEFAULT 'delete' CHECK(on_expire IN ('delete','retain'))); CREATE TABLE versions(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,number INTEGER NOT NULL,PRIMARY KEY(project,number)); CREATE TABLE expiry(project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,lifetime INTEGER NOT NULL CHECK(lifetime>0),expires_at INTEGER NOT NULL); PRAGMA user_version=4;").unwrap();
-        let access = serde_json::to_string(&Access::default().store().unwrap()).unwrap();
-        db.execute(
-            "INSERT INTO projects(id,name,revision,current,next,auth,max_storage,on_expire) VALUES('v4','kept','rev-v4',2,3,?1,777777,'retain')",
-            [access],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO versions(project,number) VALUES('v4',1),('v4',2)",
-            [],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO expiry(project,lifetime,expires_at) VALUES('v4',3600,2000000000)",
-            [],
-        )
-        .unwrap();
-        drop(db);
-
-        let store = open(dir.path(), "http://localhost:8080", None).unwrap();
-        let project = project(&store, "v4").unwrap();
-        assert_eq!(project.current, 2);
-        assert!(!project.comments);
-        assert_eq!(project.next_comment, 1);
-        assert_eq!(project.max_storage, 777777);
-        assert!(matches!(project.on_expire, ExpiryAction::Retain));
-        assert_eq!(
-            store
-                .db
-                .query_row(
-                    "SELECT count(*) FROM versions WHERE project='v4'",
-                    [],
-                    |r| r.get::<_, u64>(0)
-                )
-                .unwrap(),
-            2
-        );
-        assert_eq!(
-            store
-                .db
-                .query_row("SELECT lifetime FROM expiry WHERE project='v4'", [], |r| {
-                    r.get::<_, i64>(0)
-                })
-                .unwrap(),
-            3600
-        );
-        assert_eq!(
-            store
-                .db
-                .query_row("PRAGMA user_version", [], |r| r.get::<_, u64>(0))
-                .unwrap(),
-            6
-        );
-    }
-
-    #[test]
-    fn upgrades_format_five_projects_preserving_data() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Connection::open(dir.path().join("sss.db")).unwrap();
-        db.execute_batch("CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,revision TEXT NOT NULL,current INTEGER NOT NULL DEFAULT 0,next INTEGER NOT NULL DEFAULT 1,auth TEXT NOT NULL,max_storage INTEGER NOT NULL DEFAULT 524288000 CHECK(max_storage>0),on_expire TEXT NOT NULL DEFAULT 'delete' CHECK(on_expire IN ('delete','retain')),comments INTEGER NOT NULL DEFAULT 0 CHECK(comments IN (0,1)),next_comment INTEGER NOT NULL DEFAULT 1); CREATE TABLE versions(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,number INTEGER NOT NULL,PRIMARY KEY(project,number)); CREATE TABLE expiry(project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,lifetime INTEGER NOT NULL CHECK(lifetime>0),expires_at INTEGER NOT NULL); CREATE TABLE comments(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,number INTEGER NOT NULL,version INTEGER NOT NULL,path TEXT NOT NULL,selector TEXT NOT NULL,element_text TEXT NOT NULL,element_html TEXT NOT NULL,selected_text TEXT,viewport_width INTEGER NOT NULL,viewport_height INTEGER NOT NULL,body TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('open','resolved')),fixed_in INTEGER,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(project,number)); PRAGMA user_version=5;").unwrap();
-        let access = serde_json::to_string(&Access::default().store().unwrap()).unwrap();
-        db.execute(
-            "INSERT INTO projects(id,name,revision,current,next,auth,max_storage,on_expire,comments,next_comment) VALUES('v5','kept','rev-v5',2,3,?1,777777,'retain',1,2)",
-            [access],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO versions(project,number) VALUES('v5',1),('v5',2)",
-            [],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO expiry(project,lifetime,expires_at) VALUES('v5',3600,?1)",
-            [crate::expiry::now() + 3600],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO comments(project,number,version,path,selector,element_text,element_html,selected_text,viewport_width,viewport_height,body,status,fixed_in,created_at,updated_at) VALUES('v5',1,2,'index.html','main > h1','Title','<h1>Title</h1>',NULL,390,844,'keep this comment','open',NULL,100,101)",
-            [],
-        )
-        .unwrap();
-        drop(db);
-
-        let store = open(dir.path(), "http://localhost:8080", None).unwrap();
-        let project = project(&store, "v5").unwrap();
-        assert_eq!(project.name, "kept");
-        assert_eq!(project.revision, "rev-v5");
-        assert_eq!(project.current, 2);
-        assert_eq!(project.next, 3);
-        assert_eq!(project.max_storage, 777777);
-        assert!(matches!(project.on_expire, ExpiryAction::Retain));
-        assert!(project.comments);
-        assert_eq!(project.next_comment, 2);
-        assert_eq!(project.expiry.unwrap().lifetime, 3600);
-        assert_eq!(
-            store
-                .db
-                .query_row(
-                    "SELECT count(*) FROM versions WHERE project='v5'",
-                    [],
-                    |r| r.get::<_, u64>(0)
-                )
-                .unwrap(),
-            2
-        );
-        assert_eq!(
-            store
-                .db
-                .query_row(
-                    "SELECT body FROM comments WHERE project='v5' AND number=1",
-                    [],
-                    |r| r.get::<_, String>(0)
-                )
-                .unwrap(),
-            "keep this comment"
-        );
-        assert!(store
-            .db
-            .query_row(
-                "SELECT closed_at IS NULL FROM projects WHERE id='v5'",
-                [],
-                |r| r.get::<_, bool>(0)
+    fn rejects_other_store_formats_without_changing_data() {
+        for version in [0, 1, 2, 3, 4, 5, 7] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sss.db");
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE projects(id TEXT); INSERT INTO projects VALUES('keep');",
             )
-            .unwrap());
-        assert_eq!(
-            store
-                .db
-                .query_row("PRAGMA user_version", [], |r| r.get::<_, u64>(0))
-                .unwrap(),
-            6
-        );
-        drop(store);
-        assert!(open(dir.path(), "http://localhost:8080", None).is_ok());
-    }
-
-    #[test]
-    fn unsupported_format_message_lists_format_six() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Connection::open(dir.path().join("sss.db")).unwrap();
-        db.execute_batch("CREATE TABLE projects(id TEXT PRIMARY KEY); PRAGMA user_version=7;")
             .unwrap();
-        drop(db);
+            db.pragma_update(None, "user_version", version).unwrap();
+            drop(db);
 
-        let error = open(dir.path(), "http://localhost:8080", None)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("format 2, 3, 4, 5, or 6"));
+            let before = fs::read(&path).unwrap();
+            let error = open(dir.path(), "http://localhost:8080", None)
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("expected format 6"));
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
     }
 }
