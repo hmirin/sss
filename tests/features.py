@@ -402,98 +402,19 @@ def exercise_features(binary):
             assert '507' in cli('new', ok=False)
             stop()
 
-            for legacy_format in [2, 3]:
-                data = root/f'legacy-data-{legacy_format}'
-                data.mkdir()
-                auth = json.dumps({'view': {'mode': 'none'}, 'write': {'mode': 'none'}})
-                deadline = int(time.time())+3600
-                with sqlite3.connect(data/'sss.db') as db:
-                    db.executescript('''
-                        CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,revision TEXT NOT NULL,
-                            current INTEGER NOT NULL DEFAULT 0,next INTEGER NOT NULL DEFAULT 1,auth TEXT NOT NULL);
-                        CREATE TABLE versions(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-                            number INTEGER NOT NULL,PRIMARY KEY(project,number));
-                        CREATE TABLE expiry(project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
-                            lifetime INTEGER NOT NULL CHECK(lifetime>0),expires_at INTEGER NOT NULL);
-                        CREATE INDEX expiry_time ON expiry(expires_at);
-                        PRAGMA user_version=2;
-                    ''')
-                    if legacy_format == 3:
-                        db.execute('ALTER TABLE projects ADD COLUMN max_storage INTEGER NOT NULL DEFAULT 777777')
-                        db.execute('PRAGMA user_version=3')
-                    for project_id in ['0123456789ab', 'abcdef012345']:
-                        db.execute('INSERT INTO projects(id,name,revision,current,next,auth) VALUES(?,?,?,?,?,?)',
-                                   [project_id, project_id, 'original-revision', 3, 4, auth])
-                        for version in [1, 3]:
-                            db.execute('INSERT INTO versions VALUES(?,?)', [project_id, version])
-                            directory = data/'projects'/project_id/str(version)
-                            directory.mkdir(parents=True)
-                            (directory/'index.html').write_text(f'{project_id} version {version}')
-                            (directory/'image.png').write_bytes(image+bytes([version]))
-                    db.execute('INSERT INTO expiry VALUES(?,?,?)', ['0123456789ab', 3600, deadline])
-                before = stored()
-                start(None, 'retain')
-                after = stored()
-                assert [row[:6] for row in after[0]] == [row[:6] for row in before[0]]
-                assert all(row[-5] == (777777 if legacy_format == 3 else 524288000) for row in after[0])
-                assert all(row[-4] == 'delete' for row in after[0])
-                assert all(row[-3:-1] == (0, 1) for row in after[0])
-                assert all(row[-1] is None for row in after[0])
-                assert after[1:] == before[1:]
-                with sqlite3.connect(data/'sss.db') as db:
-                    assert db.execute('PRAGMA user_version').fetchone()[0] == 6
-                    assert db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
-                    column = next(c for c in db.execute('PRAGMA table_info(projects)') if c[1] == 'on_expire')
-                    assert column[2] == 'TEXT' and column[3] == 1
-                    assert db.execute("SELECT COUNT(*) FROM comments").fetchone()[0] == 0
-                for project_id in ['0123456789ab', 'abcdef012345']:
-                    info = cli('info', '--project', project_id)
-                    assert info['on_expire'] == 'delete'
-                    assert info['max_storage_bytes'] == (777777 if legacy_format == 3 else 524288000)
-                    assert info['expires_at'] == (deadline if project_id == '0123456789ab' else None)
-                    assert get(f'/s/{project_id}/versions/1/image.png')[1] == image+b'\x01'
-                    assert get(f'/s/{project_id}/image.png')[1] == image+b'\x03'
-                stop()
-                start(None, 'retain')
-                assert stored() == after
-                stop()
-            with sqlite3.connect(data/'sss.db') as db:
-                db.execute('PRAGMA user_version=1')
             before = stored()
-            result = subprocess.run([binary, 'serve', '--data-dir', str(data)],
-                                    env=env, text=True, capture_output=True, timeout=5)
-            assert result.returncode != 0 and 'unsupported data format' in result.stderr
-            assert stored() == before
-            with sqlite3.connect(data/'sss.db') as db:
-                assert db.execute('PRAGMA user_version').fetchone()[0] == 1
-
-            data = root/'failed-upgrade-data'
-            data.mkdir()
-            with sqlite3.connect(data/'sss.db') as db:
-                db.executescript('''
-                    CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,revision TEXT NOT NULL,
-                        current INTEGER NOT NULL DEFAULT 0,next INTEGER NOT NULL DEFAULT 1,auth TEXT NOT NULL);
-                    CREATE TABLE versions(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-                        number INTEGER NOT NULL,PRIMARY KEY(project,number));
-                    CREATE TABLE expiry(project TEXT PRIMARY KEY,lifetime INTEGER NOT NULL);
-                    PRAGMA user_version=2;
-                ''')
-                db.execute('INSERT INTO projects VALUES(?,?,?,?,?,?)', ['atomic', 'atomic', 'revision', 1, 2, auth])
-                db.execute('INSERT INTO versions VALUES(?,?)', ['atomic', 1])
-            directory = data/'projects'/'atomic'/'1'
-            directory.mkdir(parents=True)
-            (directory/'image.png').write_bytes(image)
-            before = stored()
-            result = subprocess.run([binary, 'serve', '--data-dir', str(data)],
-                                    env=env, text=True, capture_output=True, timeout=5)
-            assert result.returncode != 0 and 'no such column' in result.stderr
-            assert stored() == before
-            with sqlite3.connect(data/'sss.db') as db:
-                assert db.execute('PRAGMA user_version').fetchone()[0] == 2
-                assert all(c[1] != 'on_expire' for c in db.execute('PRAGMA table_info(projects)'))
+            for version in [1, 2, 3, 4, 5, 7]:
+                with sqlite3.connect(data/'sss.db') as db:
+                    db.execute(f'PRAGMA user_version={version}')
+                result = subprocess.run([binary, 'serve', '--data-dir', str(data)],
+                                        env=env, text=True, capture_output=True, timeout=5)
+                assert result.returncode != 0 and 'expected format 6' in result.stderr
+                assert stored() == before
+                with sqlite3.connect(data/'sss.db') as db:
+                    assert db.execute('PRAGMA user_version').fetchone()[0] == version
         finally:
             if watcher and watcher.poll() is None:
                 watcher.kill()
                 watcher.wait()
             stop()
-    print('PASS: info/doctor, authenticated text/binary diff, debounced watch, expiration defaults/override/enforcement/cleanup/restart, retention defaults/precedence/null/rejection/deadlines, retained bytes/rows across recurring and startup cleanup, format 2/3 upgrade preservation and retained quota enforcement, failed-upgrade atomic rollback and format refusal')
+    print('PASS: info/doctor, authenticated text/binary diff, debounced watch, expiration defaults/override/enforcement/cleanup/restart, retention defaults/precedence/null/rejection/deadlines, retained bytes/rows across recurring and startup cleanup, retained quota enforcement and unsupported format refusal')
