@@ -11,6 +11,7 @@ use std::{
     io::Read,
     path::{Component, Path, PathBuf},
     sync::Mutex,
+    time::Duration,
 };
 
 #[derive(Clone, Default)]
@@ -83,12 +84,12 @@ impl Client {
         }
     }
 
-    async fn notices(&self) -> Vec<Value> {
+    async fn notices(&self, check_locally: bool) -> Vec<Value> {
         if !crate::notices::notices_enabled() {
             return Vec::new();
         }
         let versions = self.version_snapshot();
-        let latest = self.latest(true).await;
+        let latest = self.latest(check_locally).await;
         crate::notices::build_notices(
             &crate::notices::current_version(),
             versions.server.as_ref(),
@@ -149,6 +150,9 @@ fn project_body(args: &ProjectArgs) -> Result<Value> {
     if let Some(value) = args.comments {
         body["comments"] = json!(value.enabled());
     }
+    if let Some(value) = args.events {
+        body["events"] = json!(value.enabled());
+    }
     if let Some(name) = &args.name {
         body["name"] = json!(name)
     }
@@ -167,6 +171,43 @@ fn project_body(args: &ProjectArgs) -> Result<Value> {
     }
     Ok(body)
 }
+
+fn event_items(response: &Value) -> Result<&[Value]> {
+    response
+        .get("events")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .context("server returned an invalid events response")
+}
+
+async fn poll_events<F, Fut>(wait: Duration, mut fetch: F) -> Result<Value>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    use tokio::time::{sleep_until, timeout_at, Instant};
+
+    let deadline = Instant::now()
+        .checked_add(wait)
+        .context("wait duration is too large")?;
+    let mut response = timeout_at(deadline, fetch())
+        .await
+        .context("event request did not complete before the --wait deadline")??;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let interval = (remaining / 2).clamp(Duration::from_millis(1), Duration::from_secs(1));
+    while event_items(&response)?.is_empty() {
+        sleep_until((Instant::now() + interval).min(deadline)).await;
+        if Instant::now() >= deadline {
+            break;
+        }
+        match timeout_at(deadline, fetch()).await {
+            Ok(result) => response = result?,
+            Err(_) => break,
+        }
+    }
+    Ok(response)
+}
+
 fn matcher(root: &Path) -> Result<Gitignore> {
     let mut b = GitignoreBuilder::new(root);
     let path = root.join(".sssignore");
@@ -470,6 +511,19 @@ pub async fn run(cli: &Cli) -> Result<()> {
                 }
             }
         }
+        Command::Events { after, wait } => {
+            let path = format!("/api/projects/{}/events?after={after}", p()?);
+            let mut response = match wait {
+                Some(duration) => {
+                    poll_events(*duration, || client.call(Method::GET, &path, None)).await?
+                }
+                None => client.call(Method::GET, &path, None).await?,
+            };
+            event_items(&response)?;
+            crate::notices::add_info(&mut response, client.notices(false).await);
+            println!("{response}");
+            return Ok(());
+        }
         Command::Versions => {
             client
                 .call(
@@ -504,7 +558,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
         _ => unreachable!(),
     };
     let mut result = result;
-    crate::notices::add_info(&mut result, client.notices().await);
+    crate::notices::add_info(&mut result, client.notices(true).await);
     println!("{result}");
     Ok(())
 }
@@ -613,7 +667,7 @@ async fn doctor(c: &Client, project: Option<&str>) -> Result<()> {
 async fn watch_directory(c: &Client, p: &str, dir: &Path) -> Result<()> {
     let initial = collect(dir, &[], true)?;
     let mut result = publish(c, p, initial.clone(), true, false).await?;
-    crate::notices::add_info(&mut result, c.notices().await);
+    crate::notices::add_info(&mut result, c.notices(true).await);
     println!("{}", serde_json::to_string_pretty(&result)?);
     eprintln!(
         "watching {}; publishing after changes settle (Ctrl-C to stop)",
@@ -766,6 +820,107 @@ async fn diff(c: &Client, p: &str, local: BTreeMap<String, Vec<u8>>) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::Cell, rc::Rc};
+
+    #[test]
+    fn event_setting_preserves_json_and_explicit_flag_overrides_it() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), r#"{"events":true}"#).unwrap();
+        let args = ProjectArgs {
+            name: None,
+            expires_in: None,
+            on_expire: None,
+            max_storage: None,
+            comments: None,
+            events: None,
+            config: Some(file.path().to_path_buf()),
+            view: None,
+            write: None,
+        };
+        assert_eq!(project_body(&args).unwrap()["events"], true);
+        let args = ProjectArgs {
+            events: Some(crate::OnOff::Off),
+            ..args
+        };
+        assert_eq!(project_body(&args).unwrap()["events"], false);
+    }
+
+    #[tokio::test]
+    async fn event_poll_returns_first_nonempty_response() {
+        let calls = Rc::new(Cell::new(0));
+        let calls_in_fetch = Rc::clone(&calls);
+        let response = poll_events(Duration::from_millis(800), move || {
+            let call = calls_in_fetch.get();
+            calls_in_fetch.set(call + 1);
+            async move {
+                if call == 0 {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    Ok(json!({"events": [], "next": 0}))
+                } else {
+                    Ok(json!({"events": [{"id": 1}], "next": 1}))
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(response["events"][0]["id"], 1);
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn event_poll_returns_unchanged_cursor_when_idle() {
+        let calls = Rc::new(Cell::new(0));
+        let calls_in_fetch = Rc::clone(&calls);
+        let response = poll_events(Duration::from_millis(80), move || {
+            calls_in_fetch.set(calls_in_fetch.get() + 1);
+            async { Ok(json!({"events": [], "next": 9})) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(response["events"], json!([]));
+        assert_eq!(response["next"], 9);
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn event_poll_keeps_last_empty_response_if_later_poll_hits_deadline() {
+        let calls = Rc::new(Cell::new(0));
+        let calls_in_fetch = Rc::clone(&calls);
+        let response = poll_events(Duration::from_millis(500), move || {
+            let call = calls_in_fetch.get();
+            calls_in_fetch.set(call + 1);
+            async move {
+                if call == 0 {
+                    Ok(json!({"events": [], "next": 4}))
+                } else {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    Ok(json!({"events": [], "next": 5}))
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(response["events"], json!([]));
+        assert_eq!(response["next"], 4);
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn event_poll_reports_a_slow_upstream_without_repolling() {
+        let calls = Rc::new(Cell::new(0));
+        let calls_in_fetch = Rc::clone(&calls);
+        let result = poll_events(Duration::from_millis(80), move || {
+            calls_in_fetch.set(calls_in_fetch.get() + 1);
+            async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(json!({"events": [], "next": 0}))
+            }
+        })
+        .await;
+        assert!(result.unwrap_err().to_string().contains("did not complete"));
+        assert_eq!(calls.get(), 1);
+    }
+
     #[test]
     fn diff_context_and_missing_newline() {
         let patch = text_patch("index.html", b"keep\nold\ntail\n", b"keep\nnew\ntail\n").unwrap();

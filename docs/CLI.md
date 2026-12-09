@@ -33,11 +33,11 @@ sss new --config project.json
 sss new --config -
 ```
 
-`new` returns `id`, `url`, `expires_in_seconds`, `expires_at`, `on_expire`, and `comments`. Page comments default to off; use `--comments on` to enable them at creation. `--comments` accepts `on` or `off`. Both `--basic_auth_view` and `--basic_auth_write` accept `inherit`, `none`, or `username:password`; omitting the viewing rule uses the server's `--default-view-auth` setting, and omitting the editing rule uses `inherit`. These set project policy. `--basic_auth` authenticates the request.
+`new` returns `id`, `url`, `expires_in_seconds`, `expires_at`, `on_expire`, `comments`, and `events`. Page comments default to off; use `--comments on` to enable them at creation. `--comments` accepts `on` or `off`. Both `--basic_auth_view` and `--basic_auth_write` accept `inherit`, `none`, or `username:password`; omitting the viewing rule uses the server's `--default-view-auth` setting, and omitting the editing rule uses `inherit`. These set project policy. `--basic_auth` authenticates the request.
 
-`list` returns project entries with `id`, `name`, `version`, `expires_in_seconds`, `expires_at`, `on_expire`, and `comments`. `list --closed` returns closed projects and expired projects retained by policy, with `state` and `closed_at`; delete-policy expired projects are omitted.
+`list` returns project entries with `id`, `name`, `version`, `expires_in_seconds`, `expires_at`, `on_expire`, `comments`, and `events`. `list --closed` returns closed projects and expired projects retained by policy, with `state` and `closed_at`; delete-policy expired projects are omitted.
 
-JSON config accepts `name`, `expires_in`, `max_storage`, `comments`, and `auth.view` / `auth.write`. Each auth object has `mode: inherit`, `mode: none`, or `mode: basic` with `username` and `password`. Explicit flags override the corresponding JSON fields. New projects default to a 500 MiB charged-storage quota across all versions.
+JSON config accepts `events`, `name`, `expires_in`, `max_storage`, `comments`, and `auth.view` / `auth.write`. Each auth object has `mode: inherit`, `mode: none`, or `mode: basic` with `username` and `password`. Explicit flags override the corresponding JSON fields. New projects default to a 500 MiB charged-storage quota across all versions.
 
 Creation and listing use the server's shared authentication. An unset server credential leaves these operations open.
 
@@ -146,7 +146,7 @@ sss doctor --project a1b2c3
 sss diff ./public --project a1b2c3
 ```
 
-`info` returns the project URL, current version, current file count and bytes, total file payload `storage_bytes` across versions, charged `quota_used_bytes`, `max_storage_bytes`, viewing/editing policies, `expires_in_seconds`, `expires_at`, `comments`, and `open_comments`. It requires editing access and never returns passwords or hashes. `expires_in_seconds` is the idle lifetime, or `null` for no expiration. `expires_at` is a Unix timestamp in seconds, or `null` for no expiration. `/api/status` returns server `quota_used_bytes` and `max_total_storage_bytes` to shared administrators.
+`info` returns the project URL, current version, current file count and bytes, total file payload `storage_bytes` across versions, charged `quota_used_bytes`, `max_storage_bytes`, viewing/editing policies, `expires_in_seconds`, `expires_at`, `comments`, `events`, and `open_comments`. It requires editing access and never returns passwords or hashes. `expires_in_seconds` is the idle lifetime, or `null` for no expiration. `expires_at` is a Unix timestamp in seconds, or `null` for no expiration. `/api/status` returns server `quota_used_bytes` and `max_total_storage_bytes` to shared administrators.
 
 ## Page Comments
 
@@ -162,6 +162,17 @@ Bare `sss comments` lists open comments. `--status` accepts `open`, `resolved`, 
 `doctor` reports the selected upstream, client/server versions, reachability, authentication checks, and an `update` object containing `cli`, `server`, `latest`, `checked_at`, and `source` (`server`, `cache`, `cli`, or `null`). `checked_at` is Unix seconds for the check result shown; when `source` is `server`, the CLI reads `X-SSS-Latest-Checked-At` even when checking a project with project-only credentials. Without a project it checks shared administration access; with `--project` it checks editing access to that project. It makes no changes and exits nonzero when a check fails.
 
 `diff` compares local files with the current published snapshot without publishing. Its JSON includes added, modified, and deleted paths and unified text patches. Binary/non-UTF-8 files and file pairs larger than 1 MiB report sizes with `content_omitted: true`. It uses editing credentials even when viewing has a separate password. If the published revision changes during comparison, retry the command.
+
+## Viewer events
+
+```sh
+sss new --name palette --events on
+sss config --project ID --events on
+sss events --project ID --after 17
+sss events --project ID --after 17 --wait 30s
+```
+
+Events default to off. Enable them independently of comments and publish a version with a question manifest. Listing requires editing access. The CLI makes one immediate GET by default (`--after` defaults to 0). With `--wait`, it polls the same cursor locally for up to the given duration. A nonempty batch returns immediately on detection. An idle deadline returns `{"events":[],"next":17}` for this example. Authentication and transport failures exit nonzero. Read results do not consume them. Use the returned cursor after processing to advance through all available pages. See [Viewer events](API.md#viewer-events) for the HTTP contract.
 
 ## Watch a Directory
 
@@ -211,4 +222,4 @@ JSON configuration accepts `"on_expire": "delete"` or `"on_expire": "retain"`. C
 
 Cleanup runs on startup and every 30 seconds and removes only expired projects with `on_expire=delete`; failed filesystem cleanup is retried. Retained expired projects and their metadata and version reserves remain charged against the server quota after restart. Use `info` or `list` to inspect `on_expire` and deadlines before they expire. `doctor` without a project reports `default_on_expire` and `default_expires_in_seconds` in its server administration check.
 
-The server creates new SQLite stores in format 6 and requires format 6 when opening an existing store. Startup rejects other formats before project cleanup.
+The server creates SQLite stores in format 7 and upgrades format 6 at startup with viewer events disabled on existing projects. Older servers reject the upgraded store. Back up a stopped server before upgrading if you may need to roll back.

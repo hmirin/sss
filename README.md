@@ -8,6 +8,7 @@ View artifacts created by Codex, Claude, or other agents from any computer or mo
 - One binary: both the server and CLI.
 - Versions: every update creates a new numbered version. Roll back to any previous version.
 - Project access: close projects and resume closed or retained expired projects.
+- Viewer events: receive structured answers from a published page and poll for them from the CLI.
 - Page comments: mark elements on published pages and track fixes through the CLI.
 - Authentication: optional Basic authentication for administration, viewing, and editing.
 
@@ -163,6 +164,53 @@ sss upload index.html assets/style.css --project a1b2c3
 ```
 
 Updates compare file hashes, transfer changed files, and switch the published version only after the complete file set is ready. Concurrent changes are checked so a stale update cannot silently overwrite a newer one.
+
+## Collect a choice from a page
+
+Create a project with `sss new --name palette --events on`. Publish these two files together using `sss sync ./public --project ID`.
+
+**public/sss-events.json**
+
+```json
+{"questions":{"palette":{"choices":["indigo","pine"]}}}
+```
+
+**public/index.html**
+
+```html
+<button id="pick">Choose indigo</button>
+<output id="status"></output>
+<script type="module">
+  const pick = document.querySelector("#pick");
+  const status = document.querySelector("#status");
+  const url = document.querySelector('meta[name="sss-events-url"]').content;
+  const clientId = crypto.randomUUID();
+
+  pick.onclick = async () => {
+    pick.disabled = true;
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({question: "palette", value: "indigo", client_id: clientId})
+      });
+      if (!response.ok) throw new Error(String(response.status));
+      status.textContent = "Choice received.";
+    } catch {
+      status.textContent = "Could not confirm your choice. Try again.";
+      pick.disabled = false;
+    }
+  };
+</script>
+```
+
+Open the page over HTTPS or localhost. The injected URL identifies the version the server delivered, even if the current version changes before the click. The page uses its viewing access to submit. The publisher uses editing access to read results:
+
+```sh
+sss events --project ID --after 0 --wait 30s
+```
+
+The CLI prints one batch and exits. It checks immediately, then polls until it finds events or the deadline expires. Save `next` after processing the batch and pass it as `--after` on the next call. Omit `--wait` for a single check. [API and limits](docs/API.md#viewer-events).
 
 ## Versions
 
@@ -407,7 +455,7 @@ Give the output to your agent, or save it as `SKILL.md` in your agent's skill di
 
 By default, `sss serve` creates `~/.sss` and stores its configuration, project metadata, and version files there. Use `--data-dir` or `SSS_DATA_DIR` to choose another location. Back up the entire data directory to preserve projects and their versions.
 
-The server creates new SQLite stores in format 6 and requires format 6 when opening an existing store. Startup rejects other formats before project cleanup.
+The server creates SQLite stores in format 7 and upgrades format 6 at startup with viewer events disabled on existing projects. Older servers reject the upgraded store. Back up a stopped server before upgrading if you may need to roll back.
 
 Retained storage quotas default to 10 GiB across the server and 500 MiB per project. Use `sss serve --max-total-storage 10GiB` for the server limit and `sss config --project ID --max-storage 500MiB` for a project's limit. When a publish would exceed either limit, it is rejected without deleting old versions. Quota accounting includes reserves for versions, directories, and files so empty snapshots consume quota. See [CLI storage limits](docs/CLI.md#publish) for details.
 
