@@ -62,6 +62,8 @@
     .panel h2 { font-size: 14px; margin: 0; padding: 12px 14px; border-bottom: 1px solid #e3dfd6; position: sticky; top: 0; background: #fff; border-radius: 10px 10px 0 0; }
     .item { padding: 12px 14px; border-bottom: 1px solid #e3dfd6; }
     .item:last-child { border-bottom: 0; }
+    .item.active { animation: active 1.6s ease-out; }
+    @keyframes active { 0%, 40% { background: #fff1e6; } 100% { background: transparent; } }
     .head { display: flex; gap: 8px; align-items: center; font-size: 12px; color: #6b675f; }
     .num { background: #e8590c; color: #fff; border-radius: 999px; min-width: 20px; line-height: 20px; text-align: center; font-weight: 700; }
     .item.done .num, .item.lost .num { background: #8a877f; }
@@ -77,7 +79,7 @@
       .panel { left: 8px; right: 8px; width: auto; }
       .label { display: none; }
     }
-    @media (prefers-reduced-motion: reduce) { .flash { animation: none; } }
+    @media (prefers-reduced-motion: reduce) { .flash, .item.active { animation: none; } }
   `;
 
   const host = document.createElement("sss-comments");
@@ -182,7 +184,10 @@
       pin.style.top = `${r.top}px`;
       pin.addEventListener("click", (e) => {
         e.stopPropagation();
+        setMode(false);
         showPanel(true);
+        focusItem(c.number);
+        placeHighlight(el, true);
       });
       ui.pins.appendChild(pin);
     });
@@ -213,6 +218,7 @@
     list.forEach((c, i) => {
       const target = locate(c);
       const item = el("div", "item" + (c.status === "resolved" ? " done" : "") + (target ? "" : " lost"));
+      item.dataset.number = String(c.number);
       const head = el("div", "head");
       head.append(el("span", "num", String(i + 1)),
         el("span", "", `On v${c.version}` + (c.status === "resolved" && c.fixed_in ? ` · fixed in v${c.fixed_in}` : c.status === "resolved" ? " · resolved" : "")));
@@ -284,6 +290,16 @@
   function showPanel(on) {
     ui.panel.hidden = !on;
     ui.list.setAttribute("aria-pressed", String(on));
+  }
+
+  function focusItem(number) {
+    const item = ui.panel.querySelector(`.item[data-number="${number}"]`);
+    if (!item) return;
+    const heading = ui.panel.querySelector("h2");
+    ui.panel.scrollTop = item.offsetTop - (heading ? heading.offsetHeight : 0);
+    item.classList.remove("active");
+    void item.offsetWidth;
+    item.classList.add("active");
   }
 
   function openComposer(target, selected) {
