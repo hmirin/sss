@@ -120,6 +120,15 @@ pub enum Command {
         #[arg(long, value_enum)]
         status: Option<CommentFilter>,
     },
+    /// List project viewer events after a cursor.
+    Events {
+        /// Return events after this cursor.
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+        /// Poll for events until this duration elapses (e.g. 30s or 2m).
+        #[arg(long, value_parser = parse_wait_duration)]
+        wait: Option<std::time::Duration>,
+    },
     /// List retained versions.
     Versions,
     /// Select a retained version as current.
@@ -168,6 +177,13 @@ impl CommentSetting {
         matches!(self, Self::On)
     }
 }
+fn parse_wait_duration(value: &str) -> std::result::Result<std::time::Duration, String> {
+    match expiry::duration(value) {
+        Ok(Some(seconds)) => Ok(std::time::Duration::from_secs(seconds as u64)),
+        Ok(None) => Err("wait duration must be finite".into()),
+        Err(_) => Err("expected a positive duration such as 30s, 2m, or 1h".into()),
+    }
+}
 #[derive(Args)]
 pub struct ProjectArgs {
     #[arg(long)]
@@ -183,6 +199,8 @@ pub struct ProjectArgs {
     pub max_storage: Option<String>,
     #[arg(long, value_enum)]
     pub comments: Option<CommentSetting>,
+    #[arg(long, value_enum)]
+    pub events: Option<CommentSetting>,
     #[arg(long)]
     pub config: Option<PathBuf>,
     #[arg(long = "basic_auth_view")]
@@ -276,4 +294,49 @@ pub fn valid_path(p: &str) -> bool {
         })
         && p.split('/').next() != Some("versions")
         && p.split('/').next() != Some("_sss")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_event_wait_duration() {
+        assert_eq!(parse_wait_duration("30s").unwrap().as_secs(), 30);
+        assert_eq!(parse_wait_duration("2m").unwrap().as_secs(), 120);
+        for value in [
+            "",
+            "0s",
+            "-1s",
+            "1",
+            "1ms",
+            "none",
+            "999999999999999999999w",
+        ] {
+            assert!(parse_wait_duration(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn parses_events_command_options() {
+        let cli = Cli::try_parse_from([
+            "sss",
+            "events",
+            "--project",
+            "abc123",
+            "--after",
+            "7",
+            "--wait",
+            "30s",
+        ])
+        .unwrap();
+        assert_eq!(cli.project.as_deref(), Some("abc123"));
+        match cli.command {
+            Some(Command::Events { after, wait }) => {
+                assert_eq!(after, 7);
+                assert_eq!(wait.unwrap().as_secs(), 30);
+            }
+            _ => panic!("expected events command"),
+        }
+    }
 }
