@@ -84,25 +84,12 @@ impl Client {
         }
     }
 
-    async fn notices(&self) -> Vec<Value> {
+    async fn notices(&self, check_locally: bool) -> Vec<Value> {
         if !crate::notices::notices_enabled() {
             return Vec::new();
         }
         let versions = self.version_snapshot();
-        let latest = self.latest(true).await;
-        crate::notices::build_notices(
-            &crate::notices::current_version(),
-            versions.server.as_ref(),
-            latest.as_ref().map(|value| &value.version),
-        )
-    }
-
-    async fn notices_from_server(&self) -> Vec<Value> {
-        if !crate::notices::notices_enabled() {
-            return Vec::new();
-        }
-        let versions = self.version_snapshot();
-        let latest = self.latest(false).await;
+        let latest = self.latest(check_locally).await;
         crate::notices::build_notices(
             &crate::notices::current_version(),
             versions.server.as_ref(),
@@ -193,72 +180,32 @@ fn event_items(response: &Value) -> Result<&[Value]> {
         .context("server returned an invalid events response")
 }
 
-async fn event_request_before<Fut>(deadline: tokio::time::Instant, request: Fut) -> Result<Value>
-where
-    Fut: std::future::Future<Output = Result<Value>>,
-{
-    match tokio::time::timeout_at(deadline, request).await {
-        Ok(result) => result,
-        Err(_) => bail!("event request did not complete before the --wait deadline"),
-    }
-}
-
-async fn event_poll_before<Fut>(
-    deadline: tokio::time::Instant,
-    request: Fut,
-) -> Result<Option<Value>>
-where
-    Fut: std::future::Future<Output = Result<Value>>,
-{
-    match tokio::time::timeout_at(deadline, request).await {
-        Ok(result) => result.map(Some),
-        Err(_) => Ok(None),
-    }
-}
-
 async fn poll_events<F, Fut>(wait: Duration, mut fetch: F) -> Result<Value>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<Value>>,
 {
-    let deadline = tokio::time::Instant::now()
+    use tokio::time::{sleep_until, timeout_at, Instant};
+
+    let deadline = Instant::now()
         .checked_add(wait)
         .context("wait duration is too large")?;
-    let mut response = event_request_before(deadline, fetch()).await?;
-    if !event_items(&response)?.is_empty() {
-        return Ok(response);
-    }
-    let now = tokio::time::Instant::now();
-    if now >= deadline {
-        return Ok(response);
-    }
-    let poll_interval = deadline
-        .duration_since(now)
-        .checked_div(2)
-        .unwrap_or_default()
-        .min(Duration::from_secs(1))
-        .max(Duration::from_nanos(1));
-
-    loop {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Ok(response);
+    let mut response = timeout_at(deadline, fetch())
+        .await
+        .context("event request did not complete before the --wait deadline")??;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let interval = (remaining / 2).clamp(Duration::from_millis(1), Duration::from_secs(1));
+    while event_items(&response)?.is_empty() {
+        sleep_until((Instant::now() + interval).min(deadline)).await;
+        if Instant::now() >= deadline {
+            break;
         }
-        let poll_at = now
-            .checked_add(poll_interval)
-            .map_or(deadline, |next| next.min(deadline));
-        tokio::time::sleep_until(poll_at).await;
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(response);
-        }
-        let Some(next_response) = event_poll_before(deadline, fetch()).await? else {
-            return Ok(response);
-        };
-        response = next_response;
-        if !event_items(&response)?.is_empty() {
-            return Ok(response);
+        match timeout_at(deadline, fetch()).await {
+            Ok(result) => response = result?,
+            Err(_) => break,
         }
     }
+    Ok(response)
 }
 
 fn matcher(root: &Path) -> Result<Gitignore> {
@@ -573,7 +520,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
                 None => client.call(Method::GET, &path, None).await?,
             };
             event_items(&response)?;
-            crate::notices::add_info(&mut response, client.notices_from_server().await);
+            crate::notices::add_info(&mut response, client.notices(false).await);
             println!("{response}");
             return Ok(());
         }
@@ -611,7 +558,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
         _ => unreachable!(),
     };
     let mut result = result;
-    crate::notices::add_info(&mut result, client.notices().await);
+    crate::notices::add_info(&mut result, client.notices(true).await);
     println!("{result}");
     Ok(())
 }
@@ -720,7 +667,7 @@ async fn doctor(c: &Client, project: Option<&str>) -> Result<()> {
 async fn watch_directory(c: &Client, p: &str, dir: &Path) -> Result<()> {
     let initial = collect(dir, &[], true)?;
     let mut result = publish(c, p, initial.clone(), true, false).await?;
-    crate::notices::add_info(&mut result, c.notices().await);
+    crate::notices::add_info(&mut result, c.notices(true).await);
     println!("{}", serde_json::to_string_pretty(&result)?);
     eprintln!(
         "watching {}; publishing after changes settle (Ctrl-C to stop)",
@@ -892,7 +839,7 @@ mod tests {
         };
         assert_eq!(project_body(&args).unwrap()["events"], true);
         let args = ProjectArgs {
-            events: Some(crate::CommentSetting::Off),
+            events: Some(crate::OnOff::Off),
             ..args
         };
         assert_eq!(project_body(&args).unwrap()["events"], false);

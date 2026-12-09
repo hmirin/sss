@@ -70,7 +70,7 @@ pub enum Command {
         max_total_storage: String,
         /// Check the latest stable release for update notices.
         #[arg(long, env = "SSS_UPDATE_CHECK", value_enum, default_value = "on")]
-        update_check: CommentSetting,
+        update_check: OnOff,
     },
     /// Create a project. Does not change the working directory or save credentials.
     New(ProjectArgs),
@@ -168,11 +168,11 @@ impl CommentFilter {
     }
 }
 #[derive(Clone, Copy, ValueEnum)]
-pub enum CommentSetting {
+pub enum OnOff {
     On,
     Off,
 }
-impl CommentSetting {
+impl OnOff {
     pub fn enabled(self) -> bool {
         matches!(self, Self::On)
     }
@@ -198,9 +198,9 @@ pub struct ProjectArgs {
     #[arg(long)]
     pub max_storage: Option<String>,
     #[arg(long, value_enum)]
-    pub comments: Option<CommentSetting>,
+    pub comments: Option<OnOff>,
     #[arg(long, value_enum)]
-    pub events: Option<CommentSetting>,
+    pub events: Option<OnOff>,
     #[arg(long)]
     pub config: Option<PathBuf>,
     #[arg(long = "basic_auth_view")]
