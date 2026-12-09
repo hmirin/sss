@@ -75,8 +75,8 @@ def exercise_comments(binary):
                 server.terminate()
                 server.wait(timeout=10)
 
-        alice = {'X-SSS-Comment-Key': 'a' * 32, 'Sec-Fetch-Site': 'same-origin'}
-        bob = {'X-SSS-Comment-Key': 'b' * 32, 'Sec-Fetch-Site': 'same-origin'}
+        same = {'Sec-Fetch-Site': 'same-origin'}
+        alice = bob = same
 
         def sample_comment(version=1, **overrides):
             body = {
@@ -141,34 +141,34 @@ def exercise_comments(binary):
             status, first, _ = request(f'/s/{project}/_sss/comments', 'POST', sample_comment(), headers=alice)
             assert status == 201 and first['number'] == 1 and first['body'] == 'Please adjust this title.'
             assert first['status'] == 'open' and first['fixed_in'] is None and first['replies'] == []
-            assert first['author'] == {'name': 'Ada Lovelace', 'publisher': False} and first['mine'] is True
+            assert first['author'] == {'name': 'Ada Lovelace', 'publisher': False} and 'mine' not in first
+            assert first['edited_at'] is None and first['edited_by'] is None
             assert first['selected_text'] is None and first['viewport'] == {'width': 390, 'height': 844}
             after_info = cli('info', '--project', project)
             assert after_info['quota_used_bytes'] == before_quota and after_info['open_comments'] == 1
-            assert request(f'/s/{project}/_sss/comments', 'POST', sample_comment())[0] == 400, 'viewer key required'
             assert request(f'/s/{project}/_sss/comments', 'POST', sample_comment(author=' '), headers=alice)[0] == 400
             assert request(f'/s/{project}/_sss/comments', 'POST', sample_comment(author='n' * 61), headers=alice)[0] == 400
-            assert request(f'/s/{project}/_sss/comments', 'POST', sample_comment(), headers={'X-SSS-Comment-Key': 'short'})[0] == 400
+            assert request(f'/s/{project}/_sss/comments', 'POST', {k: v for k, v in sample_comment().items() if k != 'author'})[0] == 400
 
-            assert request(f'/s/{project}/_sss/comments/1', 'PATCH', {'body': 'Hijack'}, headers=bob)[0] == 403
-            assert request(f'/s/{project}/_sss/comments/1', 'DELETE', headers=bob)[0] == 403
-            status, updated, _ = request(f'/s/{project}/_sss/comments/1', 'PATCH', {'body': 'Updated from viewer'}, headers=alice)
-            assert status == 200 and updated['body'] == 'Updated from viewer' and updated['edited_at'] is not None
+            assert request(f'/s/{project}/_sss/comments/1', 'PATCH', {'body': 'No editor name'}, headers=bob)[0] == 400
+            status, updated, _ = request(f'/s/{project}/_sss/comments/1', 'PATCH', {'body': 'Edited by Bob', 'author': 'Bob'}, headers=bob)
+            assert status == 200 and updated['body'] == 'Edited by Bob'
+            assert updated['edited_by'] == 'Bob' and updated['edited_at'] is not None
+            assert updated['author']['name'] == 'Ada Lovelace', 'editing keeps the original author'
 
             status, thread, _ = request(f'/s/{project}/_sss/comments/1/replies', 'POST', {'body': ' Agreed ', 'author': 'Bob'}, headers=bob)
             assert status == 201 and [r['body'] for r in thread['replies']] == ['Agreed']
             reply = thread['replies'][0]
-            assert reply['id'] == 1 and reply['kind'] == 'reply' and reply['mine'] is True
-            assert reply['author'] == {'name': 'Bob', 'publisher': False} and thread['mine'] is False
+            assert reply['id'] == 1 and reply['kind'] == 'reply' and reply['author'] == {'name': 'Bob', 'publisher': False}
             assert request(f'/s/{project}/_sss/comments/1/replies', 'POST', {'body': '', 'author': 'Bob'}, headers=bob)[0] == 400
             assert request(f'/s/{project}/_sss/comments/1/replies', 'POST', {'body': 'x'}, headers=bob)[0] == 400
-            assert request(f'/s/{project}/_sss/comments/1/replies/1', 'PATCH', {'body': 'Not yours'}, headers=alice)[0] == 403
-            assert request(f'/s/{project}/_sss/comments/1/replies/1', 'DELETE', headers=alice)[0] == 403
-            status, thread, _ = request(f'/s/{project}/_sss/comments/1/replies/1', 'PATCH', {'body': 'Agreed, edited'}, headers=bob)
-            assert status == 200 and thread['replies'][0]['body'] == 'Agreed, edited' and thread['replies'][0]['edited_at']
-            assert request(f'/s/{project}/_sss/comments/1/replies/9', 'PATCH', {'body': 'x'}, headers=bob)[0] == 404
+            status, thread, _ = request(f'/s/{project}/_sss/comments/1/replies/1', 'PATCH', {'body': 'Agreed, edited', 'author': 'Ada'}, headers=alice)
+            assert status == 200 and thread['replies'][0]['body'] == 'Agreed, edited'
+            assert thread['replies'][0]['edited_by'] == 'Ada' and thread['replies'][0]['edited_at']
+            assert request(f'/s/{project}/_sss/comments/1/replies/9', 'PATCH', {'body': 'x', 'author': 'Bob'}, headers=bob)[0] == 404
+            assert request(f'/s/{project}/_sss/comments/1/replies/9', 'DELETE', headers=bob)[0] == 404
             assert request(f'/s/{project}/_sss/comments/1/replies', 'POST', {'body': 'x', 'author': 'Bob'},
-                           headers={**bob, 'Sec-Fetch-Site': 'cross-site'})[0] == 403
+                           headers={'Sec-Fetch-Site': 'cross-site'})[0] == 403
 
             status, thread, _ = request(f'/s/{project}/_sss/comments/1', 'PATCH',
                                         {'status': 'resolved', 'fixed_in': 1, 'author': 'Bob', 'reply': 'Done'}, headers=bob)
@@ -181,13 +181,11 @@ def exercise_comments(binary):
             assert status == 200 and [r['kind'] for r in thread['replies']] == ['reply', 'resolved', 'reopened']
             assert thread['replies'][-1]['body'] == ''
 
-            listed = request(f'/s/{project}/_sss/comments', headers=bob)[1]['comments'][0]
-            assert listed['mine'] is False and listed['replies'][0]['mine'] is True
-            anonymous = request(f'/s/{project}/_sss/comments')[1]['comments'][0]
-            assert anonymous['mine'] is False and all(r['mine'] is False for r in anonymous['replies'])
-
-            status, deleted, _ = request(f'/s/{project}/_sss/comments/1', 'DELETE', headers=alice)
+            status, deleted, _ = request(f'/s/{project}/_sss/comments/1/replies/1', 'DELETE', headers=bob)
+            assert status == 200 and deleted == {'deleted': True, 'number': 1, 'reply': 1}
+            status, deleted, _ = request(f'/s/{project}/_sss/comments/1', 'DELETE', headers=bob)
             assert status == 200 and deleted == {'deleted': True, 'number': 1}
+            assert request(f'/s/{project}/_sss/comments/1', 'DELETE', headers=bob)[0] == 404
             with sqlite3.connect(data / 'sss.db') as db:
                 assert db.execute('SELECT COUNT(*) FROM comment_replies WHERE project=?', [project]).fetchone()[0] == 0
             status, second, _ = request(f'/s/{project}/_sss/comments', 'POST', sample_comment(), headers=alice)
@@ -238,16 +236,13 @@ def exercise_comments(binary):
             assert [(r['kind'], r['author']) for r in reopened['replies']] == [
                 ('resolved', {'name': 'Publisher', 'publisher': True}),
                 ('reopened', {'name': 'Publisher', 'publisher': True})]
-            assert reopened['replies'][1]['body'] == 'Still off on mobile' and 'mine' not in reopened
+            assert reopened['replies'][1]['body'] == 'Still off on mobile'
             assert cli('comments', '--project', project)['open'] == 1
             replied = cli('comments', 'reply', '2', '--project', project, '--body', 'Looking into it', '--author', 'Agent')
             assert replied['replies'][-1]['author'] == {'name': 'Agent', 'publisher': True}
             reply_id = replied['replies'][-1]['id']
-            viewer_view = request(f'/s/{project}/_sss/comments', headers=alice)[1]['comments'][0]
-            assert viewer_view['replies'][-1]['mine'] is False, 'viewers cannot edit publisher replies'
-            assert request(f'/s/{project}/_sss/comments/2/replies/{reply_id}', 'DELETE', headers=alice)[0] == 403
             edited = request(f'/api/projects/{project}/comments/2', 'PATCH', {'body': 'Publisher may edit'}, auth=admin)
-            assert edited[0] == 200 and edited[1]['body'] == 'Publisher may edit'
+            assert edited[0] == 200 and edited[1]['body'] == 'Publisher may edit' and edited[1]['edited_by'] == 'Publisher'
             assert cli('comments', 'delete', '2', '--project', project, '--reply', str(reply_id))['reply'] == reply_id
             assert all(r['id'] != reply_id for r in cli('comments', '--project', project)['comments'][0]['replies'])
 
@@ -255,7 +250,7 @@ def exercise_comments(binary):
                 next_comment = db.execute('SELECT next_comment FROM projects WHERE id=?', [project]).fetchone()[0]
                 assert next_comment == 4, "the deleted proxy-case comment kept its number"
                 db.execute("INSERT INTO comments(project,number,version,path,selector,element_text,element_html,selected_text,viewport_width,viewport_height,body,status,fixed_in,created_at,updated_at) VALUES(?,99,1,'index.html','main','x','<main>x</main>',NULL,390,844,'untrusted viewer text','open',NULL,1,1)", [project])
-                db.execute("INSERT INTO comment_replies(project,comment,id,kind,author,publisher,owner,body,fixed_in,created_at,edited_at) VALUES(?,99,1,'reply','x',0,NULL,'cascades',NULL,1,NULL)", [project])
+                db.execute("INSERT INTO comment_replies(project,comment,id,kind,author,publisher,body,fixed_in,created_at,edited_at,edited_by) VALUES(?,99,1,'reply','x',0,'cascades',NULL,1,NULL,NULL)", [project])
             assert cli('config', '--project', project, '--comments', 'off')['comments'] is False
             assert request(f'/api/projects/{project}/comments', auth=admin)[0] == 200
             assert request(f'/s/{project}/_sss/comments.js')[0] == 404
@@ -307,4 +302,4 @@ def exercise_comments(binary):
             assert next(project for project in listed if project['id'] == enabled_by_new['id'])['comments'] is True
         finally:
             stop()
-    print('PASS: comment threads, authorship, replies, resolution history, comments enablement, injection, viewer APIs, publisher CLI/API, validation, auth, limits, path reservation, and cleanup')
+    print('PASS: comment threads, shared editing, authorship, replies, resolution history, comments enablement, injection, viewer APIs, publisher CLI/API, validation, auth, limits, path reservation, and cleanup')

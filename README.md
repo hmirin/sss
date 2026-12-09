@@ -455,7 +455,7 @@ Give the output to your agent, or save it as `SKILL.md` in your agent's skill di
 
 By default, `sss serve` creates `~/.sss` and stores its configuration, project metadata, and version files there. Use `--data-dir` or `SSS_DATA_DIR` to choose another location. Back up the entire data directory to preserve projects and their versions.
 
-The server creates SQLite stores in format 8 and upgrades formats 6 and 7 at startup. The upgrade disables viewer events on existing projects and turns existing comments into anonymous threads that only the publisher can edit or delete. Older servers reject the upgraded store. Back up a stopped server before upgrading if you may need to roll back.
+The server creates SQLite stores in format 8 and upgrades formats 6 and 7 at startup. The upgrade disables viewer events on existing projects and turns existing comments into threads without an author name. Older servers reject the upgraded store. Back up a stopped server before upgrading if you may need to roll back.
 
 Retained storage quotas default to 10 GiB across the server and 500 MiB per project. Use `sss serve --max-total-storage 10GiB` for the server limit and `sss config --project ID --max-storage 500MiB` for a project's limit. When a publish would exceed either limit, it is rejected without deleting old versions. Quota accounting includes reserves for versions, directories, and files so empty snapshots consume quota. See [CLI storage limits](docs/CLI.md#publish) for details.
 

@@ -46,17 +46,14 @@
       }
     },
   };
-  function browserKey() {
-    let value = store.get("sss.comments.key");
-    if (!value || !/^[A-Za-z0-9_-]{32,128}$/.test(value)) {
-      const bytes = crypto.getRandomValues(new Uint8Array(24));
-      value = btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-      store.set("sss.comments.key", value);
-    }
-    return value;
-  }
-  const key = browserKey();
+  const ADJECTIVES = ["Amber", "Brisk", "Calm", "Clever", "Coral", "Dusky", "Gentle", "Golden", "Jolly", "Lucky", "Mellow", "Misty", "Nimble", "Quiet", "Rapid", "Rusty", "Silver", "Sunny", "Swift", "Witty"];
+  const ANIMALS = ["Badger", "Crane", "Dolphin", "Falcon", "Fox", "Gecko", "Heron", "Ibis", "Koala", "Lynx", "Marten", "Otter", "Owl", "Panda", "Puffin", "Raven", "Seal", "Stoat", "Tern", "Wren"];
+  const pick = (list) => list[crypto.getRandomValues(new Uint32Array(1))[0] % list.length];
   let myName = squash(store.get("sss.comments.name"));
+  if (!myName) {
+    myName = `${pick(ADJECTIVES)} ${pick(ANIMALS)}`;
+    store.set("sss.comments.name", myName);
+  }
 
   const CSS_TEXT = `
     :host { all: initial; }
@@ -86,7 +83,6 @@
     textarea, input { width: 100%; border: 1px solid #e3dfd6; border-radius: 7px; padding: 8px; font: inherit; font-size: 16px; color: inherit; background: #fff; }
     textarea { min-height: 76px; resize: vertical; }
     textarea:focus, input:focus { outline: 2px solid #e8590c; outline-offset: 1px; }
-    input.name { margin-bottom: 6px; padding: 6px 8px; }
     .row { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 8px; }
     .btn { border: 1px solid #e3dfd6; background: #fff; color: #1c1b19; border-radius: 7px; padding: 6px 12px; }
     .btn.primary { background: #17171a; border-color: #17171a; color: #f5f5f2; font-weight: 600; }
@@ -130,9 +126,8 @@
     .reply { margin-top: 10px; }
     .reply textarea { min-height: 38px; height: 38px; font-size: 14px; padding: 8px 12px; border-radius: 19px; resize: none; }
     .reply.open textarea { min-height: 64px; height: auto; border-radius: 7px; resize: vertical; font-size: 16px; }
-    .reply .row, .reply .name { display: none; }
+    .reply .row { display: none; }
     .reply.open .row { display: flex; }
-    .reply.open .name { display: block; }
     .reopen { margin: 10px 0 0 36px; }
     .empty { padding: 18px 14px; color: #6b675f; font-size: 13px; }
     .me { position: sticky; bottom: 0; background: #fff; border-top: 1px solid #e3dfd6; padding: 8px 12px; font-size: 12px; color: #6b675f; display: flex; align-items: center; gap: 6px; border-radius: 0 0 10px 10px; }
@@ -166,7 +161,6 @@
       <div class="menu entry-menu" role="menu" hidden></div>
       <div class="composer card" hidden>
         <div class="quote target"></div>
-        <input class="name composer-name" placeholder="Your name" aria-label="Your name" maxlength="${LIMITS.author}" autocomplete="name">
         <textarea class="composer-text" placeholder="Write a comment" aria-label="Comment" maxlength="${LIMITS.body}"></textarea>
         <div class="row"><span class="err"></span><button class="btn cancel">Cancel</button><button class="btn primary save">Comment</button></div>
       </div>
@@ -177,7 +171,7 @@
   const ui = {
     hl: $(".hl"), pins: $(".pins"), list: $(".list"), mode: $(".mode"), count: $(".count"),
     bar: $(".bar"), menu: $(".page-menu"), entryMenu: $(".entry-menu"), composer: $(".composer"),
-    target: $(".target"), name: $(".composer-name"), text: $(".composer-text"), save: $(".save"),
+    target: $(".target"), text: $(".composer-text"), save: $(".save"),
     err: $(".err"), panel: $(".panel"), toast: $(".toast"),
   };
 
@@ -306,9 +300,11 @@
     return date.toLocaleDateString(undefined, sameYear ? { month: "short", day: "numeric" } : { year: "numeric", month: "short", day: "numeric" });
   }
 
-  function timeNode(created, edited) {
-    const t = el("span", "when", relativeTime(created) + (edited ? " · edited" : ""));
-    t.title = new Date(created * 1000).toLocaleString() + (edited ? `\nEdited ${new Date(edited * 1000).toLocaleString()}` : "");
+  function timeNode(entry) {
+    const edited = entry.edited_at ? ` · edited by ${entry.edited_by || "someone"}` : "";
+    const t = el("span", "when", relativeTime(entry.created_at) + edited);
+    t.title = new Date(entry.created_at * 1000).toLocaleString() +
+      (entry.edited_at ? `\nEdited ${new Date(entry.edited_at * 1000).toLocaleString()}` : "");
     return t;
   }
 
@@ -383,19 +379,17 @@
   function rootEntry(c) {
     const entry = el("div", "entry");
     const meta = el("div");
-    meta.append(nameNode(c.author), timeNode(c.created_at, c.edited_at));
+    meta.append(nameNode(c.author), timeNode(c));
     const items = [["Link to this comment", () => copyLink(c)]];
     const target = locate(c);
     if (target) items.push(["Show on page", () => showOnPage(target)]);
-    if (c.mine) {
-      items.push(["Edit", () => { editing = `c${c.number}`; renderPanel(); }]);
-      items.push(["Delete thread", () => {
-        if (confirm("Delete this comment and all its replies?")) send("DELETE", `/${c.number}`);
-      }, true]);
-    }
+    items.push(["Edit", () => { editing = `c${c.number}`; renderPanel(); }]);
+    items.push(["Delete thread", () => {
+      if (confirm("Delete this comment and all its replies?")) send("DELETE", `/${c.number}`);
+    }, true]);
     entry.append(avatar(c.author), meta, moreButton("Comment actions", items));
     if (editing === `c${c.number}`) {
-      entry.appendChild(editor(c.body, false, (body) => request("PATCH", `/${c.number}`, { body })));
+      entry.appendChild(editor(c.body, false, (body) => request("PATCH", `/${c.number}`, { body, author: myName })));
     } else {
       entry.appendChild(el("div", "body", c.body));
     }
@@ -403,7 +397,6 @@
   }
 
   function replyItems(c, r) {
-    if (!r.mine) return [];
     return [
       ["Edit", () => { editing = `r${c.number}.${r.id}`; renderPanel(); }],
       ["Delete", () => {
@@ -414,23 +407,23 @@
 
   function replyEntry(c, r) {
     const editingThis = editing === `r${c.number}.${r.id}`;
-    const save = (body) => request("PATCH", `/${c.number}/replies/${r.id}`, { body });
+    const save = (body) => request("PATCH", `/${c.number}/replies/${r.id}`, { body, author: myName });
     const items = replyItems(c, r);
     if (r.kind !== "reply") {
       const event = el("div", "event");
       const what = r.kind === "resolved"
         ? (r.fixed_in ? `marked as resolved in v${r.fixed_in}` : "marked as resolved")
         : "re-opened";
-      event.append(el("b", "", displayName(r.author)), el("span", "", what), timeNode(r.created_at, r.edited_at));
-      if (items.length) event.appendChild(moreButton("Reply actions", items));
+      event.append(el("b", "", displayName(r.author)), el("span", "", what), timeNode(r));
+      event.appendChild(moreButton("Reply actions", items));
       if (editingThis) event.appendChild(editor(r.body, true, save));
       else if (r.body) event.appendChild(el("div", "body", r.body));
       return event;
     }
     const entry = el("div", "entry");
     const meta = el("div");
-    meta.append(nameNode(r.author), timeNode(r.created_at, r.edited_at));
-    entry.append(avatar(r.author), meta, items.length ? moreButton("Reply actions", items) : el("span"));
+    meta.append(nameNode(r.author), timeNode(r));
+    entry.append(avatar(r.author), meta, moreButton("Reply actions", items));
     entry.appendChild(editingThis ? editor(r.body, false, save) : el("div", "body", r.body));
     return entry;
   }
@@ -455,7 +448,6 @@
 
   function replyBox(c) {
     const box = el("div", "reply");
-    const name = myName ? null : nameField("name");
     const area = el("textarea");
     area.placeholder = "Reply";
     area.setAttribute("aria-label", `Reply to comment ${labelOf(c)}`);
@@ -466,15 +458,9 @@
     const submit = button("Reply", "btn small primary", async () => {
       const body = area.value.trim();
       if (!body) return;
-      const author = name ? rememberName(name.value) : myName;
-      if (!author) {
-        err.textContent = "Enter your name";
-        name.focus();
-        return;
-      }
       submit.disabled = true;
       try {
-        await request("POST", `/${c.number}/replies`, { body, author });
+        await request("POST", `/${c.number}/replies`, { body, author: myName });
         replyDrafts.delete(c.number);
         await load(true);
       } catch (e) {
@@ -496,15 +482,12 @@
     area.addEventListener("keydown", (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") submit.click();
     });
-    if (name) box.appendChild(name);
     box.append(area, row);
     return box;
   }
 
   async function setStatus(c, status) {
-    const author = myName || rememberName(prompt("Your name") || "");
-    if (!author) return;
-    const body = status === "resolved" ? { status, fixed_in: version, author } : { status, author };
+    const body = status === "resolved" ? { status, fixed_in: version, author: myName } : { status, author: myName };
     const reply = (replyDrafts.get(c.number) || "").trim();
     if (reply) body.reply = reply;
     try {
@@ -550,7 +533,7 @@
 
   function renderMe() {
     const me = el("div", "me");
-    if (changingName || !myName) {
+    if (changingName) {
       const input = nameField("");
       const saveName = button("Save", "btn small", () => {
         if (rememberName(input.value)) {
@@ -613,8 +596,7 @@
   }
 
   async function request(method, suffix, body) {
-    const headers = { "x-sss-comment-key": key };
-    if (body) headers["content-type"] = "application/json";
+    const headers = body ? { "content-type": "application/json" } : {};
     const res = await fetch(api + suffix, {
       method,
       credentials: "same-origin",
@@ -732,15 +714,13 @@
     ui.target.textContent = selected ? `“${selected}”` : textOf(target) || `<${target.localName}>`;
     ui.err.textContent = "";
     ui.text.value = "";
-    ui.name.value = myName;
-    ui.name.hidden = Boolean(myName);
     ui.composer.hidden = false;
     const r = target.getBoundingClientRect();
     const w = ui.composer.offsetWidth;
     const h = ui.composer.offsetHeight;
     ui.composer.style.left = `${Math.max(12, Math.min(r.left, innerWidth - w - 12))}px`;
     ui.composer.style.top = `${r.bottom + h + 16 < innerHeight ? r.bottom + 8 : Math.max(12, r.top - h - 8)}px`;
-    (myName ? ui.text : ui.name).focus({ preventScroll: true });
+    ui.text.focus({ preventScroll: true });
   }
 
   function closeComposer() {
@@ -752,12 +732,6 @@
   async function save() {
     const body = ui.text.value.trim();
     if (!body || !draft) return;
-    const author = myName || rememberName(ui.name.value);
-    if (!author) {
-      ui.err.textContent = "Enter your name";
-      ui.name.focus();
-      return;
-    }
     const { target, selected } = draft;
     const shallow = target.cloneNode(false);
     const html = shallow.outerHTML.replace(/<\/[^>]+>$/, (end) => (target.childNodes.length ? "…" : "") + end);
@@ -771,7 +745,7 @@
         element_html: clip(html, LIMITS.html),
         selected_text: selected,
         viewport: { width: Math.max(1, innerWidth), height: Math.max(1, innerHeight) },
-        author,
+        author: myName,
         body,
       });
       closeComposer();

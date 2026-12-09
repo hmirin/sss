@@ -1,11 +1,10 @@
 use super::*;
 use axum::extract::MatchedPath;
-use sha2::{Digest, Sha256};
 
 pub(super) const THREADS_SCHEMA: &str = "ALTER TABLE comments ADD COLUMN author TEXT NOT NULL DEFAULT '';
-ALTER TABLE comments ADD COLUMN owner TEXT;
 ALTER TABLE comments ADD COLUMN edited_at INTEGER;
-CREATE TABLE comment_replies(project TEXT NOT NULL,comment INTEGER NOT NULL,id INTEGER NOT NULL CHECK(id>0),kind TEXT NOT NULL CHECK(kind IN ('reply','resolved','reopened')),author TEXT NOT NULL,publisher INTEGER NOT NULL CHECK(publisher IN (0,1)),owner TEXT,body TEXT NOT NULL,fixed_in INTEGER,created_at INTEGER NOT NULL,edited_at INTEGER,PRIMARY KEY(project,comment,id),FOREIGN KEY(project,comment) REFERENCES comments(project,number) ON DELETE CASCADE);";
+ALTER TABLE comments ADD COLUMN edited_by TEXT;
+CREATE TABLE comment_replies(project TEXT NOT NULL,comment INTEGER NOT NULL,id INTEGER NOT NULL CHECK(id>0),kind TEXT NOT NULL CHECK(kind IN ('reply','resolved','reopened')),author TEXT NOT NULL,publisher INTEGER NOT NULL CHECK(publisher IN (0,1)),body TEXT NOT NULL,fixed_in INTEGER,created_at INTEGER NOT NULL,edited_at INTEGER,edited_by TEXT,PRIMARY KEY(project,comment,id),FOREIGN KEY(project,comment) REFERENCES comments(project,number) ON DELETE CASCADE);";
 
 const MAX_THREADS_PER_PROJECT: u64 = 1_000;
 const MAX_REPLIES_PER_THREAD: u64 = 200;
@@ -13,42 +12,29 @@ const MAX_REPLIES_PER_PROJECT: u64 = 5_000;
 const MAX_BODY_CHARS: usize = 4_000;
 const MAX_AUTHOR_CHARS: usize = 60;
 const PUBLISHER_NAME: &str = "Publisher";
-const KEY_HEADER: &str = "x-sss-comment-key";
 
-/// Who is acting on a thread. Viewers prove ownership of their own entries
-/// with a per-browser key; the publisher (write permission) may act on any.
+/// Viewers have no accounts, so names are self-declared labels and every
+/// viewer may edit or delete any entry. The publisher may omit the name.
 enum Caller {
-    Viewer { owner: Option<String> },
+    Viewer,
     Publisher,
 }
 impl Caller {
-    fn owns(&self, owner: Option<&str>) -> bool {
-        match self {
-            Self::Publisher => true,
-            Self::Viewer { owner: Some(mine) } => owner == Some(mine.as_str()),
-            Self::Viewer { owner: None } => false,
-        }
-    }
-
     fn author(&self, name: Option<String>) -> Result<Author, ApiError> {
-        match self {
-            Self::Publisher => Ok(Author {
-                name: match name {
-                    Some(name) => clean_author(name)?,
-                    None => PUBLISHER_NAME.into(),
-                },
+        match (self, name) {
+            (Self::Publisher, None) => Ok(Author {
+                name: PUBLISHER_NAME.into(),
                 publisher: true,
-                owner: None,
             }),
-            Self::Viewer { owner } => Ok(Author {
-                name: clean_author(name.ok_or_else(|| bad("author is required"))?)?,
+            (Self::Publisher, Some(name)) => Ok(Author {
+                name: clean_author(name)?,
+                publisher: true,
+            }),
+            (Self::Viewer, Some(name)) => Ok(Author {
+                name: clean_author(name)?,
                 publisher: false,
-                owner: Some(
-                    owner
-                        .clone()
-                        .ok_or_else(|| bad("x-sss-comment-key header is required"))?,
-                ),
             }),
+            (Self::Viewer, None) => Err(bad("author is required")),
         }
     }
 }
@@ -61,26 +47,10 @@ fn authorize(
 ) -> Result<(Caller, Project), ApiError> {
     if matched.as_str().starts_with("/api/") {
         auth(s, h, Some(p), "write")?;
-        return Ok((Caller::Publisher, project(s, p)?));
+        Ok((Caller::Publisher, project(s, p)?))
+    } else {
+        Ok((Caller::Viewer, view_project(s, h, p, true)?))
     }
-    let row = view_project(s, h, p, true)?;
-    let owner = match h.get(KEY_HEADER) {
-        None => None,
-        Some(value) => {
-            let key = value
-                .to_str()
-                .ok()
-                .filter(|key| {
-                    (32..=128).contains(&key.len())
-                        && key
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-                })
-                .ok_or_else(|| bad("invalid x-sss-comment-key header"))?;
-            Some(hex::encode(Sha256::digest(key.as_bytes())))
-        }
-    };
-    Ok((Caller::Viewer { owner }, row))
 }
 
 fn guard_write(h: &HeaderMap, s: &Store, matched: &MatchedPath) -> Result<(), ApiError> {
@@ -123,7 +93,6 @@ impl CommentStatus {
 struct Author {
     name: String,
     publisher: bool,
-    owner: Option<String>,
 }
 impl Author {
     fn json(&self) -> Value {
@@ -164,10 +133,11 @@ struct Reply {
     fixed_in: Option<u64>,
     created_at: i64,
     edited_at: Option<i64>,
+    edited_by: Option<String>,
 }
 impl Reply {
-    fn json(&self, caller: Option<&Caller>) -> Value {
-        let mut value = json!({
+    fn json(&self) -> Value {
+        json!({
             "id": self.id,
             "kind": self.kind.as_str(),
             "author": self.author.json(),
@@ -175,11 +145,8 @@ impl Reply {
             "fixed_in": self.fixed_in,
             "created_at": self.created_at,
             "edited_at": self.edited_at,
-        });
-        if let Some(caller) = caller {
-            value["mine"] = json!(caller.owns(self.author.owner.as_deref()));
-        }
-        value
+            "edited_by": self.edited_by,
+        })
     }
 }
 
@@ -199,12 +166,12 @@ struct Comment {
     created_at: i64,
     updated_at: i64,
     edited_at: Option<i64>,
+    edited_by: Option<String>,
     replies: Vec<Reply>,
 }
 impl Comment {
-    /// `caller` is set for viewer responses, which mark the caller's own entries.
-    fn json(&self, caller: Option<&Caller>) -> Value {
-        let mut value = json!({
+    fn json(&self) -> Value {
+        json!({
             "number": self.number,
             "version": self.version,
             "path": self.path,
@@ -220,16 +187,13 @@ impl Comment {
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "edited_at": self.edited_at,
-            "replies": self.replies.iter().map(|reply| reply.json(caller)).collect::<Vec<_>>(),
-        });
-        if let Some(caller) = caller {
-            value["mine"] = json!(caller.owns(self.author.owner.as_deref()));
-        }
-        value
+            "edited_by": self.edited_by,
+            "replies": self.replies.iter().map(Reply::json).collect::<Vec<_>>(),
+        })
     }
 }
 
-const COMMENT_COLUMNS: &str = "number,version,path,selector,element_text,element_html,selected_text,viewport_width,viewport_height,body,status,fixed_in,created_at,updated_at,author,owner,edited_at";
+const COMMENT_COLUMNS: &str = "number,version,path,selector,element_text,element_html,selected_text,viewport_width,viewport_height,body,status,fixed_in,created_at,updated_at,author,edited_at,edited_by";
 fn comment_from_row(row: &Row<'_>) -> rusqlite::Result<Comment> {
     let status: String = row.get(10)?;
     let fixed_in: Option<u64> = row.get(11)?;
@@ -250,14 +214,14 @@ fn comment_from_row(row: &Row<'_>) -> rusqlite::Result<Comment> {
         author: Author {
             name: row.get(14)?,
             publisher: false,
-            owner: row.get(15)?,
         },
-        edited_at: row.get(16)?,
+        edited_at: row.get(15)?,
+        edited_by: row.get(16)?,
         replies: Vec::new(),
     })
 }
 const REPLY_COLUMNS: &str =
-    "comment,id,kind,author,publisher,owner,body,fixed_in,created_at,edited_at";
+    "comment,id,kind,author,publisher,body,fixed_in,created_at,edited_at,edited_by";
 fn reply_from_row(row: &Row<'_>) -> rusqlite::Result<(u64, Reply)> {
     let kind: String = row.get(2)?;
     Ok((
@@ -268,12 +232,12 @@ fn reply_from_row(row: &Row<'_>) -> rusqlite::Result<(u64, Reply)> {
             author: Author {
                 name: row.get(3)?,
                 publisher: row.get(4)?,
-                owner: row.get(5)?,
             },
-            body: row.get(6)?,
-            fixed_in: row.get(7)?,
-            created_at: row.get(8)?,
-            edited_at: row.get(9)?,
+            body: row.get(5)?,
+            fixed_in: row.get(6)?,
+            created_at: row.get(7)?,
+            edited_at: row.get(8)?,
+            edited_by: row.get(9)?,
         },
     ))
 }
@@ -309,13 +273,6 @@ fn threads(db: &Connection, p: &str, number: Option<u64>) -> Result<Vec<Comment>
 }
 fn thread(db: &Connection, p: &str, number: u64) -> Result<Comment, ApiError> {
     threads(db, p, Some(number))?.pop().ok_or_else(missing)
-}
-fn find_reply(comment: &Comment, id: u64) -> Result<&Reply, ApiError> {
-    comment
-        .replies
-        .iter()
-        .find(|reply| reply.id == id)
-        .ok_or_else(missing)
 }
 
 #[derive(Deserialize)]
@@ -416,7 +373,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchField<T> {
     }
 }
 /// `reply` is text left in the thread alongside a status change, as in
-/// "Fixed in v3" when resolving.
+/// "Fixed in v3" when resolving. `author` names whoever makes the change.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PatchComment {
@@ -442,6 +399,8 @@ struct NewReply {
 #[serde(deny_unknown_fields)]
 struct EditReply {
     body: String,
+    #[serde(default)]
+    author: Option<String>,
 }
 fn parse<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, ApiError> {
     serde_json::from_value(value).map_err(|_| bad("invalid comment request"))
@@ -460,13 +419,6 @@ fn insert_reply(
     number: u64,
     entry: NewEntry<'_>,
 ) -> Result<(), ApiError> {
-    let NewEntry {
-        kind,
-        author,
-        body,
-        fixed_in,
-        now,
-    } = entry;
     let (in_thread, in_project): (u64, u64) = tx.query_row(
         "SELECT (SELECT count(*) FROM comment_replies WHERE project=?1 AND comment=?2),(SELECT count(*) FROM comment_replies WHERE project=?1)",
         params![p, number],
@@ -479,22 +431,21 @@ fn insert_reply(
         ));
     }
     tx.execute(
-        "INSERT INTO comment_replies(project,comment,id,kind,author,publisher,owner,body,fixed_in,created_at,edited_at) VALUES(?1,?2,(SELECT coalesce(max(id),0)+1 FROM comment_replies WHERE project=?1 AND comment=?2),?3,?4,?5,?6,?7,?8,?9,NULL)",
+        "INSERT INTO comment_replies(project,comment,id,kind,author,publisher,body,fixed_in,created_at,edited_at,edited_by) VALUES(?1,?2,(SELECT coalesce(max(id),0)+1 FROM comment_replies WHERE project=?1 AND comment=?2),?3,?4,?5,?6,?7,?8,NULL,NULL)",
         params![
             p,
             number,
-            kind.as_str(),
-            author.name,
-            author.publisher,
-            author.owner,
-            body,
-            fixed_in,
-            now,
+            entry.kind.as_str(),
+            entry.author.name,
+            entry.author.publisher,
+            entry.body,
+            entry.fixed_in,
+            entry.now,
         ],
     )?;
     tx.execute(
         "UPDATE comments SET updated_at=?1 WHERE project=?2 AND number=?3",
-        params![now, p, number],
+        params![entry.now, p, number],
     )?;
     Ok(())
 }
@@ -533,7 +484,7 @@ fn create_thread(
         params![next_number, p],
     )?;
     tx.execute(
-        "INSERT INTO comments(project,number,version,path,selector,element_text,element_html,selected_text,viewport_width,viewport_height,body,status,fixed_in,created_at,updated_at,author,owner,edited_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'open',NULL,?12,?12,?13,?14,NULL)",
+        "INSERT INTO comments(project,number,version,path,selector,element_text,element_html,selected_text,viewport_width,viewport_height,body,status,fixed_in,created_at,updated_at,author,edited_at,edited_by) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'open',NULL,?12,?12,?13,NULL,NULL)",
         params![
             p,
             number,
@@ -548,7 +499,6 @@ fn create_thread(
             text,
             now,
             author.name,
-            author.owner,
         ],
     )?;
     tx.commit()?;
@@ -575,15 +525,7 @@ fn patch_thread(
     let edited_body = match patch.body {
         PatchField::Missing => None,
         PatchField::Null => return Err(bad("body must be a string")),
-        PatchField::Value(body) => {
-            if !caller.owns(comment.author.owner.as_deref()) {
-                return Err(ApiError(
-                    StatusCode::FORBIDDEN,
-                    "only the author can edit this comment".into(),
-                ));
-            }
-            Some(clean_body(body, 1)?)
-        }
+        PatchField::Value(body) => Some(clean_body(body, 1)?),
     };
     let status = match patch.status {
         PatchField::Null => return Err(bad("status must be open or resolved")),
@@ -630,30 +572,37 @@ fn patch_thread(
     if transition.is_none() && reply.as_deref().is_some_and(|text| !text.is_empty()) {
         return Err(bad("reply requires a status change"));
     }
-    let entry_author = transition
-        .map(|_| caller.author(patch.author))
-        .transpose()?;
+    let actor = if transition.is_some() || edited_body.is_some() {
+        Some(caller.author(patch.author)?)
+    } else {
+        None
+    };
+    let editor = edited_body
+        .as_ref()
+        .and(actor.as_ref())
+        .map(|a| a.name.clone());
     let now = crate::expiry::now();
     let tx = s.db.transaction()?;
     tx.execute(
-        "UPDATE comments SET body=coalesce(?1,body),edited_at=CASE WHEN ?1 IS NULL THEN edited_at ELSE ?4 END,status=?2,fixed_in=?3,updated_at=?4 WHERE project=?5 AND number=?6",
+        "UPDATE comments SET body=coalesce(?1,body),edited_at=CASE WHEN ?1 IS NULL THEN edited_at ELSE ?4 END,edited_by=coalesce(?7,edited_by),status=?2,fixed_in=?3,updated_at=?4 WHERE project=?5 AND number=?6",
         params![
             edited_body,
             status.as_str(),
             status.fixed_in(),
             now,
             p,
-            number
+            number,
+            editor
         ],
     )?;
-    if let (Some(kind), Some(author)) = (transition, entry_author) {
+    if let (Some(kind), Some(author)) = (transition, actor.as_ref()) {
         insert_reply(
             &tx,
             p,
             number,
             NewEntry {
                 kind,
-                author: &author,
+                author,
                 body: reply.as_deref().unwrap_or(""),
                 fixed_in: status.fixed_in(),
                 now,
@@ -664,17 +613,8 @@ fn patch_thread(
     Ok(())
 }
 
-fn thread_response(
-    s: &Store,
-    p: &str,
-    number: u64,
-    caller: &Caller,
-) -> Result<Json<Value>, ApiError> {
-    let comment = thread(&s.db, p, number)?;
-    Ok(Json(comment.json(match caller {
-        Caller::Publisher => None,
-        viewer => Some(viewer),
-    })))
+fn thread_response(s: &Store, p: &str, number: u64) -> Result<Json<Value>, ApiError> {
+    Ok(Json(thread(&s.db, p, number)?.json()))
 }
 
 pub(super) async fn comments_js(
@@ -711,9 +651,9 @@ pub(super) async fn list(
     let s = state.lock().unwrap();
     let (caller, row) = authorize(&s, &h, &p, &matched)?;
     let all = threads(&s.db, &p, None)?;
-    if let Caller::Viewer { .. } = caller {
+    if let Caller::Viewer = caller {
         return Ok(Json(json!({
-            "comments": all.iter().map(|c| c.json(Some(&caller))).collect::<Vec<_>>(),
+            "comments": all.iter().map(Comment::json).collect::<Vec<_>>(),
         })));
     }
     let filter = query.status.as_deref().unwrap_or("open");
@@ -723,7 +663,7 @@ pub(super) async fn list(
     let comments = all
         .iter()
         .filter(|comment| filter == "all" || comment.status.as_str() == filter)
-        .map(|comment| comment.json(None))
+        .map(Comment::json)
         .collect::<Vec<_>>();
     Ok(Json(json!({
         "project": p,
@@ -747,7 +687,7 @@ pub(super) async fn create(
     let body: NewComment = parse(value)?;
     let author = caller.author(Some(body.author.clone()))?;
     let number = create_thread(&mut s, &p, author, body)?;
-    let response = thread_response(&s, &p, number, &caller)?;
+    let response = thread_response(&s, &p, number)?;
     Ok((StatusCode::CREATED, response).into_response())
 }
 
@@ -762,7 +702,7 @@ pub(super) async fn update(
     guard_write(&h, &s, &matched)?;
     let (caller, _) = authorize(&s, &h, &p, &matched)?;
     patch_thread(&mut s, &p, number, &caller, parse(value)?)?;
-    thread_response(&s, &p, number, &caller)
+    thread_response(&s, &p, number)
 }
 
 pub(super) async fn delete(
@@ -773,18 +713,14 @@ pub(super) async fn delete(
 ) -> ApiResult {
     let s = state.lock().unwrap();
     guard_write(&h, &s, &matched)?;
-    let (caller, _) = authorize(&s, &h, &p, &matched)?;
-    let comment = thread(&s.db, &p, number)?;
-    if !caller.owns(comment.author.owner.as_deref()) {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "only the author can delete this comment".into(),
-        ));
-    }
-    s.db.execute(
+    authorize(&s, &h, &p, &matched)?;
+    let deleted = s.db.execute(
         "DELETE FROM comments WHERE project=?1 AND number=?2",
         params![p, number],
     )?;
+    if deleted == 0 {
+        return Err(missing());
+    }
     Ok(Json(json!({"deleted":true,"number":number})))
 }
 
@@ -817,27 +753,20 @@ pub(super) async fn create_reply(
         },
     )?;
     tx.commit()?;
-    let response = thread_response(&s, &p, number, &caller)?;
+    let response = thread_response(&s, &p, number)?;
     Ok((StatusCode::CREATED, response).into_response())
 }
 
-fn owned_reply(
-    s: &Store,
-    p: &str,
-    number: u64,
-    id: u64,
-    caller: &Caller,
-) -> Result<ReplyKind, ApiError> {
-    let comment = thread(&s.db, p, number)?;
-    let reply = find_reply(&comment, id)?;
-    if caller.owns(reply.author.owner.as_deref()) {
-        Ok(reply.kind)
-    } else {
-        Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "only the author can change this reply".into(),
-        ))
-    }
+fn find_reply_kind(s: &Store, p: &str, number: u64, id: u64) -> Result<ReplyKind, ApiError> {
+    let kind: Option<String> =
+        s.db.query_row(
+            "SELECT kind FROM comment_replies WHERE project=?1 AND comment=?2 AND id=?3",
+            params![p, number, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let kind = kind.ok_or_else(missing)?;
+    ReplyKind::from_db(&kind).map_err(ApiError::from)
 }
 
 pub(super) async fn update_reply(
@@ -850,8 +779,9 @@ pub(super) async fn update_reply(
     let s = state.lock().unwrap();
     guard_write(&h, &s, &matched)?;
     let (caller, _) = authorize(&s, &h, &p, &matched)?;
-    let kind = owned_reply(&s, &p, number, id, &caller)?;
+    let kind = find_reply_kind(&s, &p, number, id)?;
     let body: EditReply = parse(value)?;
+    let editor = caller.author(body.author)?;
     let min = if matches!(kind, ReplyKind::Reply) {
         1
     } else {
@@ -859,10 +789,10 @@ pub(super) async fn update_reply(
     };
     let text = clean_body(body.body, min)?;
     s.db.execute(
-        "UPDATE comment_replies SET body=?1,edited_at=?2 WHERE project=?3 AND comment=?4 AND id=?5",
-        params![text, crate::expiry::now(), p, number, id],
+        "UPDATE comment_replies SET body=?1,edited_at=?2,edited_by=?3 WHERE project=?4 AND comment=?5 AND id=?6",
+        params![text, crate::expiry::now(), editor.name, p, number, id],
     )?;
-    thread_response(&s, &p, number, &caller)
+    thread_response(&s, &p, number)
 }
 
 pub(super) async fn delete_reply(
@@ -873,8 +803,8 @@ pub(super) async fn delete_reply(
 ) -> ApiResult {
     let s = state.lock().unwrap();
     guard_write(&h, &s, &matched)?;
-    let (caller, _) = authorize(&s, &h, &p, &matched)?;
-    owned_reply(&s, &p, number, id, &caller)?;
+    authorize(&s, &h, &p, &matched)?;
+    find_reply_kind(&s, &p, number, id)?;
     s.db.execute(
         "DELETE FROM comment_replies WHERE project=?1 AND comment=?2 AND id=?3",
         params![p, number, id],
@@ -910,14 +840,10 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, 8);
-        let migrated = thread(&store.db, "legacy", 1).unwrap();
-        assert_eq!(migrated.body, "old note");
-        assert_eq!(migrated.author.name, "");
-        assert!(migrated.replies.is_empty());
-        let viewer = Caller::Viewer {
-            owner: Some("someone".into()),
-        };
-        assert!(!viewer.owns(migrated.author.owner.as_deref()));
-        assert!(Caller::Publisher.owns(migrated.author.owner.as_deref()));
+        let migrated = thread(&store.db, "legacy", 1).unwrap().json();
+        assert_eq!(migrated["body"], "old note");
+        assert_eq!(migrated["author"], json!({"name": "", "publisher": false}));
+        assert_eq!(migrated["edited_by"], Value::Null);
+        assert_eq!(migrated["replies"], json!([]));
     }
 }
