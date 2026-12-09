@@ -1,3 +1,4 @@
+mod comments;
 mod events;
 
 use crate::{
@@ -121,7 +122,7 @@ fn open(root: &FsPath, url: &str, credential: Option<&str>) -> Result<Store> {
         0 => db.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_master)", [], |r| {
             r.get(0)
         })?,
-        6 | 7 => db.query_row(
+        6..=8 => db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects')",
             [],
             |r| r.get(0),
@@ -129,29 +130,28 @@ fn open(root: &FsPath, url: &str, credential: Option<&str>) -> Result<Store> {
         _ => false,
     };
     if !valid {
-        bail!("unsupported data format {version}; expected format 7")
+        bail!("unsupported data format {version}; expected format 8")
     }
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+    let tx = db.transaction()?;
     if version == 0 {
-        let tx = db.transaction()?;
-        tx.execute_batch("CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,revision TEXT NOT NULL,current INTEGER NOT NULL DEFAULT 0,next INTEGER NOT NULL DEFAULT 1,auth TEXT NOT NULL,max_storage INTEGER NOT NULL DEFAULT 524288000 CHECK(max_storage>0),on_expire TEXT NOT NULL DEFAULT 'delete' CHECK(on_expire IN ('delete','retain')),comments INTEGER NOT NULL DEFAULT 0 CHECK(comments IN (0,1)),next_comment INTEGER NOT NULL DEFAULT 1,closed_at INTEGER,events INTEGER NOT NULL DEFAULT 0 CHECK(events IN (0,1)),next_event INTEGER NOT NULL DEFAULT 1 CHECK(next_event>0));
+        tx.execute_batch("CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,revision TEXT NOT NULL,current INTEGER NOT NULL DEFAULT 0,next INTEGER NOT NULL DEFAULT 1,auth TEXT NOT NULL,max_storage INTEGER NOT NULL DEFAULT 524288000 CHECK(max_storage>0),on_expire TEXT NOT NULL DEFAULT 'delete' CHECK(on_expire IN ('delete','retain')),comments INTEGER NOT NULL DEFAULT 0 CHECK(comments IN (0,1)),next_comment INTEGER NOT NULL DEFAULT 1,closed_at INTEGER);
         CREATE TABLE versions(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,number INTEGER NOT NULL,PRIMARY KEY(project,number));
         CREATE TABLE expiry(project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,lifetime INTEGER NOT NULL CHECK(lifetime>0),expires_at INTEGER NOT NULL);
         CREATE TABLE comments(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,number INTEGER NOT NULL,version INTEGER NOT NULL,path TEXT NOT NULL,selector TEXT NOT NULL,element_text TEXT NOT NULL,element_html TEXT NOT NULL,selected_text TEXT,viewport_width INTEGER NOT NULL,viewport_height INTEGER NOT NULL,body TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('open','resolved')),fixed_in INTEGER,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(project,number));
         CREATE INDEX expiry_time ON expiry(expires_at);
-        PRAGMA user_version=6;")?;
-        tx.execute_batch(events::EVENTS_SCHEMA)?;
-        tx.execute_batch("PRAGMA user_version=7;")?;
-        tx.commit()?;
-    } else if version == 6 {
-        let tx = db.transaction()?;
-        tx.execute_batch("ALTER TABLE projects ADD COLUMN events INTEGER NOT NULL DEFAULT 0 CHECK(events IN (0,1));
-        ALTER TABLE projects ADD COLUMN next_event INTEGER NOT NULL DEFAULT 1 CHECK(next_event>0);
-        PRAGMA user_version=6;")?;
-        tx.execute_batch(events::EVENTS_SCHEMA)?;
-        tx.execute_batch("PRAGMA user_version=7;")?;
-        tx.commit()?;
+        ")?;
     }
+    if version < 7 {
+        tx.execute_batch("ALTER TABLE projects ADD COLUMN events INTEGER NOT NULL DEFAULT 0 CHECK(events IN (0,1));
+        ALTER TABLE projects ADD COLUMN next_event INTEGER NOT NULL DEFAULT 1 CHECK(next_event>0);")?;
+        tx.execute_batch(events::EVENTS_SCHEMA)?;
+    }
+    if version < 8 {
+        tx.execute_batch(comments::THREADS_SCHEMA)?;
+        tx.execute_batch("PRAGMA user_version=8;")?;
+    }
+    tx.commit()?;
     let admin = credential
         .map(|v| {
             let (u, p) = crate::auth::split(v)?;
@@ -630,113 +630,6 @@ async fn resume_project(
 fn summary(s: &Store, p: &str, row: &Project) -> Value {
     json!({"project":p,"expires_at":row.expiry.map(|e|e.expires_at),"expires_in_seconds":row.expiry.map(|e|e.lifetime),"max_storage_bytes":row.max_storage,"on_expire":row.on_expire,"name":row.name,"revision":row.revision,"version":row.current,"url":format!("{}/s/{p}/",s.public_url),"version_url":if row.current==0 {Value::Null}else{json!(format!("{}/s/{p}/versions/{}/",s.public_url,row.current))},"events":row.events})
 }
-#[derive(Clone, Copy)]
-enum CommentStatus {
-    Open,
-    Resolved { fixed_in: Option<u64> },
-}
-impl CommentStatus {
-    fn from_db(status: &str, fixed_in: Option<u64>) -> rusqlite::Result<Self> {
-        match (status, fixed_in) {
-            ("open", None) => Ok(Self::Open),
-            ("resolved", fixed_in) => Ok(Self::Resolved { fixed_in }),
-            _ => Err(rusqlite::Error::InvalidQuery),
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Resolved { .. } => "resolved",
-        }
-    }
-
-    fn fixed_in(self) -> Option<u64> {
-        match self {
-            Self::Open => None,
-            Self::Resolved { fixed_in } => fixed_in,
-        }
-    }
-}
-struct Comment {
-    number: u64,
-    version: u64,
-    path: String,
-    selector: String,
-    element_text: String,
-    element_html: String,
-    selected_text: Option<String>,
-    viewport_width: u64,
-    viewport_height: u64,
-    body: String,
-    status: CommentStatus,
-    created_at: i64,
-    updated_at: i64,
-}
-impl Comment {
-    fn json(&self) -> Value {
-        json!({
-            "number": self.number,
-            "version": self.version,
-            "path": self.path,
-            "selector": self.selector,
-            "element_text": self.element_text,
-            "element_html": self.element_html,
-            "selected_text": self.selected_text,
-            "viewport": {"width": self.viewport_width, "height": self.viewport_height},
-            "body": self.body,
-            "status": self.status.as_str(),
-            "fixed_in": self.status.fixed_in(),
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-        })
-    }
-}
-fn comment_from_row(row: &Row<'_>) -> rusqlite::Result<Comment> {
-    let status: String = row.get(10)?;
-    let fixed_in: Option<u64> = row.get(11)?;
-    Ok(Comment {
-        number: row.get(0)?,
-        version: row.get(1)?,
-        path: row.get(2)?,
-        selector: row.get(3)?,
-        element_text: row.get(4)?,
-        element_html: row.get(5)?,
-        selected_text: row.get(6)?,
-        viewport_width: row.get(7)?,
-        viewport_height: row.get(8)?,
-        body: row.get(9)?,
-        status: CommentStatus::from_db(&status, fixed_in)?,
-        created_at: row.get(12)?,
-        updated_at: row.get(13)?,
-    })
-}
-const COMMENT_COLUMNS: &str = "number,version,path,selector,element_text,element_html,selected_text,viewport_width,viewport_height,body,status,fixed_in,created_at,updated_at";
-fn open_comment_count(db: &Connection, p: &str) -> Result<u64> {
-    Ok(db.query_row(
-        "SELECT count(*) FROM comments WHERE project=?1 AND status='open'",
-        [p],
-        |row| row.get(0),
-    )?)
-}
-fn all_comments(db: &Connection, p: &str) -> Result<Vec<Comment>> {
-    let mut statement = db.prepare(&format!(
-        "SELECT {COMMENT_COLUMNS} FROM comments WHERE project=?1 ORDER BY number"
-    ))?;
-    let comments = statement
-        .query_map([p], comment_from_row)?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(comments)
-}
-fn find_comment(db: &Connection, p: &str, number: u64) -> Result<Option<Comment>> {
-    Ok(db
-        .query_row(
-            &format!("SELECT {COMMENT_COLUMNS} FROM comments WHERE project=?1 AND number=?2"),
-            params![p, number],
-            comment_from_row,
-        )
-        .optional()?)
-}
 fn view_project(
     s: &Store,
     h: &HeaderMap,
@@ -791,105 +684,6 @@ fn same_origin_request(h: &HeaderMap, public_url: &str) -> Result<(), ApiError> 
         rejected()
     }
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CommentViewport {
-    width: u64,
-    height: u64,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NewComment {
-    version: u64,
-    path: String,
-    selector: String,
-    element_text: String,
-    element_html: String,
-    #[serde(deserialize_with = "deserialize_required_option")]
-    selected_text: Option<String>,
-    viewport: CommentViewport,
-    body: String,
-}
-fn deserialize_required_option<'de, D, T>(
-    deserializer: D,
-) -> std::result::Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::deserialize(deserializer)
-}
-fn validate_comment_text(value: &str, min: usize, max: usize) -> bool {
-    let count = value.chars().count();
-    (min..=max).contains(&count)
-}
-fn clean_comment_body(body: String) -> Result<String, ApiError> {
-    let body = body.trim().to_owned();
-    if validate_comment_text(&body, 1, 4000) {
-        Ok(body)
-    } else {
-        Err(bad("body must contain 1 to 4000 characters"))
-    }
-}
-fn validate_new_comment(body: NewComment) -> Result<(NewComment, String), ApiError> {
-    if !valid_path(&body.path) {
-        return Err(bad("invalid path"));
-    }
-    if !validate_comment_text(&body.selector, 1, 1000) {
-        return Err(bad("selector must contain 1 to 1000 characters"));
-    }
-    if !validate_comment_text(&body.element_text, 0, 500) {
-        return Err(bad("element_text must contain at most 500 characters"));
-    }
-    if !validate_comment_text(&body.element_html, 0, 2000) {
-        return Err(bad("element_html must contain at most 2000 characters"));
-    }
-    if body
-        .selected_text
-        .as_deref()
-        .is_some_and(|text| !validate_comment_text(text, 1, 1000))
-    {
-        return Err(bad("selected_text must contain 1 to 1000 characters"));
-    }
-    if !(1..=100_000).contains(&body.viewport.width)
-        || !(1..=100_000).contains(&body.viewport.height)
-    {
-        return Err(bad("viewport dimensions must be between 1 and 100000"));
-    }
-    let clean_body = clean_comment_body(body.body.clone())?;
-    Ok((body, clean_body))
-}
-#[derive(Default)]
-enum PatchField<T> {
-    #[default]
-    Missing,
-    Null,
-    Value(T),
-}
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchField<T> {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        Ok(match Option::<T>::deserialize(deserializer)? {
-            Some(value) => Self::Value(value),
-            None => Self::Null,
-        })
-    }
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PatchComment {
-    #[serde(default)]
-    status: PatchField<String>,
-    #[serde(default)]
-    fixed_in: PatchField<u64>,
-    #[serde(default)]
-    body: PatchField<String>,
-}
-fn parse_comment_body<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, ApiError> {
-    serde_json::from_value(value).map_err(|_| bad("invalid comment request"))
-}
 fn require_existing_version(s: &Store, p: &str, version: u64) -> Result<(), ApiError> {
     let exists: bool = s.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM versions WHERE project=?1 AND number=?2)",
@@ -901,260 +695,6 @@ fn require_existing_version(s: &Store, p: &str, version: u64) -> Result<(), ApiE
     } else {
         Err(bad("version does not exist"))
     }
-}
-fn insert_comment(
-    s: &mut Store,
-    p: &str,
-    body: NewComment,
-    clean_body: String,
-) -> Result<Comment, ApiError> {
-    require_existing_version(s, p, body.version)?;
-    let count: u64 = s.db.query_row(
-        "SELECT count(*) FROM comments WHERE project=?1",
-        [p],
-        |row| row.get(0),
-    )?;
-    if count >= 1000 {
-        return Err(ApiError(
-            StatusCode::INSUFFICIENT_STORAGE,
-            "comment limit reached".into(),
-        ));
-    }
-    let project_row = project(s, p)?;
-    let number = project_row.next_comment;
-    let next_number = number.checked_add(1).ok_or_else(|| {
-        ApiError(
-            StatusCode::INSUFFICIENT_STORAGE,
-            "comment number exhausted".into(),
-        )
-    })?;
-    let now = crate::expiry::now();
-    let tx = s.db.transaction()?;
-    tx.execute(
-        "UPDATE projects SET next_comment=?1 WHERE id=?2",
-        params![next_number, p],
-    )?;
-    tx.execute(
-        "INSERT INTO comments(project,number,version,path,selector,element_text,element_html,selected_text,viewport_width,viewport_height,body,status,fixed_in,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'open',NULL,?12,?12)",
-        params![
-            p,
-            number,
-            body.version,
-            body.path,
-            body.selector,
-            body.element_text,
-            body.element_html,
-            body.selected_text,
-            body.viewport.width,
-            body.viewport.height,
-            clean_body,
-            now,
-        ],
-    )?;
-    tx.commit()?;
-    Ok(Comment {
-        number,
-        version: body.version,
-        path: body.path,
-        selector: body.selector,
-        element_text: body.element_text,
-        element_html: body.element_html,
-        selected_text: body.selected_text,
-        viewport_width: body.viewport.width,
-        viewport_height: body.viewport.height,
-        body: clean_body,
-        status: CommentStatus::Open,
-        created_at: now,
-        updated_at: now,
-    })
-}
-fn patch_comment(
-    s: &mut Store,
-    p: &str,
-    number: u64,
-    patch: PatchComment,
-) -> Result<Comment, ApiError> {
-    if matches!(patch.status, PatchField::Missing)
-        && matches!(patch.fixed_in, PatchField::Missing)
-        && matches!(patch.body, PatchField::Missing)
-    {
-        return Err(bad("specify status, fixed_in, or body"));
-    }
-    let mut comment = find_comment(&s.db, p, number)?.ok_or_else(missing)?;
-    let updated_body = match patch.body {
-        PatchField::Missing => comment.body.clone(),
-        PatchField::Null => return Err(bad("body must be a string")),
-        PatchField::Value(body) => clean_comment_body(body)?,
-    };
-    let status = match patch.status {
-        PatchField::Null => return Err(bad("status must be open or resolved")),
-        PatchField::Value(status) if status == "open" => {
-            if matches!(patch.fixed_in, PatchField::Value(_)) {
-                return Err(bad("fixed_in requires resolved status"));
-            }
-            CommentStatus::Open
-        }
-        PatchField::Value(status) if status == "resolved" => {
-            let fixed_in = match patch.fixed_in {
-                PatchField::Value(version) => {
-                    require_existing_version(s, p, version)?;
-                    Some(version)
-                }
-                PatchField::Missing | PatchField::Null => None,
-            };
-            CommentStatus::Resolved { fixed_in }
-        }
-        PatchField::Value(_) => return Err(bad("status must be open or resolved")),
-        PatchField::Missing => match (comment.status, patch.fixed_in) {
-            (CommentStatus::Open, PatchField::Value(_)) => {
-                return Err(bad("fixed_in requires resolved status"));
-            }
-            (CommentStatus::Open, PatchField::Missing | PatchField::Null) => CommentStatus::Open,
-            (CommentStatus::Resolved { .. }, PatchField::Missing) => comment.status,
-            (CommentStatus::Resolved { .. }, PatchField::Null) => {
-                CommentStatus::Resolved { fixed_in: None }
-            }
-            (CommentStatus::Resolved { .. }, PatchField::Value(version)) => {
-                require_existing_version(s, p, version)?;
-                CommentStatus::Resolved {
-                    fixed_in: Some(version),
-                }
-            }
-        },
-    };
-    let updated_at = crate::expiry::now();
-    s.db.execute(
-        "UPDATE comments SET body=?1,status=?2,fixed_in=?3,updated_at=?4 WHERE project=?5 AND number=?6",
-        params![
-            updated_body,
-            status.as_str(),
-            status.fixed_in(),
-            updated_at,
-            p,
-            number,
-        ],
-    )?;
-    comment.body = updated_body;
-    comment.status = status;
-    comment.updated_at = updated_at;
-    Ok(comment)
-}
-async fn viewer_comments_js(
-    State(state): State<Shared>,
-    Path(p): Path<String>,
-    h: HeaderMap,
-) -> Response {
-    let s = state.lock().unwrap();
-    if let Err(error) = view_project(&s, &h, &p, true) {
-        return error.into_response();
-    }
-    (
-        [
-            ("content-type", "text/javascript; charset=utf-8"),
-            ("cache-control", "no-store"),
-            ("x-content-type-options", "nosniff"),
-        ],
-        include_str!("comments.js"),
-    )
-        .into_response()
-}
-async fn viewer_comments(
-    State(state): State<Shared>,
-    Path(p): Path<String>,
-    h: HeaderMap,
-) -> ApiResult {
-    let s = state.lock().unwrap();
-    view_project(&s, &h, &p, true)?;
-    let comments = all_comments(&s.db, &p)?;
-    Ok(Json(
-        json!({"comments":comments.iter().map(Comment::json).collect::<Vec<_>>()}),
-    ))
-}
-async fn create_viewer_comment(
-    State(state): State<Shared>,
-    Path(p): Path<String>,
-    h: HeaderMap,
-    Json(value): Json<Value>,
-) -> Result<Response, ApiError> {
-    let mut s = state.lock().unwrap();
-    same_origin_request(&h, &s.public_url)?;
-    view_project(&s, &h, &p, true)?;
-    let body: NewComment = parse_comment_body(value)?;
-    let (body, clean_body) = validate_new_comment(body)?;
-    let comment = insert_comment(&mut s, &p, body, clean_body)?;
-    Ok((StatusCode::CREATED, Json(comment.json())).into_response())
-}
-async fn viewer_patch_comment(
-    State(state): State<Shared>,
-    Path((p, number)): Path<(String, u64)>,
-    h: HeaderMap,
-    Json(value): Json<Value>,
-) -> ApiResult {
-    let mut s = state.lock().unwrap();
-    same_origin_request(&h, &s.public_url)?;
-    view_project(&s, &h, &p, true)?;
-    let patch = parse_comment_body(value)?;
-    Ok(Json(patch_comment(&mut s, &p, number, patch)?.json()))
-}
-async fn delete_viewer_comment(
-    State(state): State<Shared>,
-    Path((p, number)): Path<(String, u64)>,
-    h: HeaderMap,
-) -> ApiResult {
-    let s = state.lock().unwrap();
-    same_origin_request(&h, &s.public_url)?;
-    view_project(&s, &h, &p, true)?;
-    let deleted = s.db.execute(
-        "DELETE FROM comments WHERE project=?1 AND number=?2",
-        params![p, number],
-    )?;
-    if deleted == 0 {
-        return Err(missing());
-    }
-    Ok(Json(json!({"deleted":true,"number":number})))
-}
-#[derive(Deserialize)]
-struct CommentListQuery {
-    status: Option<String>,
-}
-async fn publisher_comments(
-    State(state): State<Shared>,
-    Path(p): Path<String>,
-    h: HeaderMap,
-    Query(query): Query<CommentListQuery>,
-) -> ApiResult {
-    let s = state.lock().unwrap();
-    auth(&s, &h, Some(&p), "write")?;
-    let row = project(&s, &p)?;
-    let filter = query.status.as_deref().unwrap_or("open");
-    if !matches!(filter, "open" | "resolved" | "all") {
-        return Err(bad("status must be open, resolved, or all"));
-    }
-    let open = open_comment_count(&s.db, &p)?;
-    let comments = all_comments(&s.db, &p)?
-        .into_iter()
-        .filter(|comment| filter == "all" || comment.status.as_str() == filter)
-        .map(|comment| comment.json())
-        .collect::<Vec<_>>();
-    Ok(Json(json!({
-        "project":p,
-        "current":row.current,
-        "comments_enabled":row.comments,
-        "open":open,
-        "comments":comments,
-    })))
-}
-async fn publisher_patch_comment(
-    State(state): State<Shared>,
-    Path((p, number)): Path<(String, u64)>,
-    h: HeaderMap,
-    Json(value): Json<Value>,
-) -> ApiResult {
-    let mut s = state.lock().unwrap();
-    auth(&s, &h, Some(&p), "write")?;
-    project(&s, &p)?;
-    let patch = parse_comment_body(value)?;
-    Ok(Json(patch_comment(&mut s, &p, number, patch)?.json()))
 }
 async fn manifest(State(state): State<Shared>, Path(p): Path<String>, h: HeaderMap) -> ApiResult {
     let s = state.lock().unwrap();
@@ -1446,7 +986,7 @@ async fn update(
     };
     s.quota_used = next_all_bytes;
     s.project_quota_used.insert(p.clone(), next_project_bytes);
-    let open_comments = open_comment_count(&s.db, &p)?;
+    let open_comments = comments::open_comment_count(&s.db, &p)?;
     Ok(Json(
         json!({"project":p,"revision":rev,"version":version,"version_url":format!("{}/s/{p}/versions/{version}/",s.public_url),"files":desired.len(),"bytes":total,"url":format!("{}/s/{p}/",s.public_url),"expires_at":expiry.map(|e|e.expires_at),"open_comments":open_comments}),
     ))
@@ -1580,7 +1120,7 @@ async fn info(State(state): State<Shared>, Path(p): Path<String>, h: HeaderMap) 
     let mut result = summary(&s, &p, &row);
     result["comments"] = json!(row.comments);
     result["events"] = json!(row.events);
-    result["open_comments"] = json!(open_comment_count(&s.db, &p)?);
+    result["open_comments"] = json!(comments::open_comment_count(&s.db, &p)?);
     let mut total_bytes = 0u64;
     let mut current_bytes = 0u64;
     let mut current_files = 0u64;
@@ -1996,12 +1536,20 @@ pub async fn serve(
         .route("/api/projects", post(new_project).get(list_projects))
         .route("/api/projects/{p}/close", post(close_project))
         .route("/api/projects/{p}/resume", post(resume_project))
-        .route("/api/projects/{p}/comments", get(publisher_comments))
-        .route("/api/projects/{p}/events", get(events::publisher_events))
+        .route("/api/projects/{p}/comments", get(comments::list))
         .route(
             "/api/projects/{p}/comments/{n}",
-            patch(publisher_patch_comment),
+            patch(comments::update).delete(comments::delete),
         )
+        .route(
+            "/api/projects/{p}/comments/{n}/replies",
+            post(comments::create_reply),
+        )
+        .route(
+            "/api/projects/{p}/comments/{n}/replies/{r}",
+            patch(comments::update_reply).delete(comments::delete_reply),
+        )
+        .route("/api/projects/{p}/events", get(events::publisher_events))
         .route(
             "/api/projects/{p}",
             get(info).patch(config).delete(delete_project),
@@ -2017,7 +1565,7 @@ pub async fn serve(
             get(snapshot_file),
         )
         .route("/api/projects/{p}/current", axum::routing::put(rollback))
-        .route("/s/{p}/_sss/comments.js", get(viewer_comments_js))
+        .route("/s/{p}/_sss/comments.js", get(comments::comments_js))
         .route(
             "/s/{p}/versions/{n}/_sss/events",
             post(events::create_viewer_event)
@@ -2025,11 +1573,19 @@ pub async fn serve(
         )
         .route(
             "/s/{p}/_sss/comments",
-            get(viewer_comments).post(create_viewer_comment),
+            get(comments::list).post(comments::create),
         )
         .route(
             "/s/{p}/_sss/comments/{n}",
-            patch(viewer_patch_comment).delete(delete_viewer_comment),
+            patch(comments::update).delete(comments::delete),
+        )
+        .route(
+            "/s/{p}/_sss/comments/{n}/replies",
+            post(comments::create_reply),
+        )
+        .route(
+            "/s/{p}/_sss/comments/{n}/replies/{r}",
+            patch(comments::update_reply).delete(comments::delete_reply),
         )
         .route("/s/{p}/", get(static_root))
         .route("/s/{p}/{*path}", get(static_asset))
@@ -2191,7 +1747,7 @@ mod tests {
 
     #[test]
     fn rejects_other_store_formats_without_changing_data() {
-        for version in [0, 1, 2, 3, 4, 5, 8] {
+        for version in [0, 1, 2, 3, 4, 5, 9] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("sss.db");
             let db = Connection::open(&path).unwrap();
@@ -2206,7 +1762,7 @@ mod tests {
             let error = open(dir.path(), "http://localhost:8080", None)
                 .err()
                 .unwrap();
-            assert!(error.to_string().contains("expected format 7"));
+            assert!(error.to_string().contains("expected format 8"));
             assert_eq!(fs::read(&path).unwrap(), before);
         }
     }

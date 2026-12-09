@@ -336,7 +336,7 @@ mod tests {
             .db
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         let migrated: (String, String, u64, u64, bool, u64, Option<i64>) = store
             .db
             .query_row(
