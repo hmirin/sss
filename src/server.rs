@@ -1,3 +1,5 @@
+mod events;
+
 use crate::{
     auth::{Access, DefaultViewAuth, Rule, StoredAccess, StoredRule},
     expiry::ExpiryAction,
@@ -119,7 +121,7 @@ fn open(root: &FsPath, url: &str, credential: Option<&str>) -> Result<Store> {
         0 => db.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_master)", [], |r| {
             r.get(0)
         })?,
-        6 => db.query_row(
+        6 | 7 => db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects')",
             [],
             |r| r.get(0),
@@ -127,17 +129,27 @@ fn open(root: &FsPath, url: &str, credential: Option<&str>) -> Result<Store> {
         _ => false,
     };
     if !valid {
-        bail!("unsupported data format {version}; expected format 6")
+        bail!("unsupported data format {version}; expected format 7")
     }
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
     if version == 0 {
         let tx = db.transaction()?;
-        tx.execute_batch("CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,revision TEXT NOT NULL,current INTEGER NOT NULL DEFAULT 0,next INTEGER NOT NULL DEFAULT 1,auth TEXT NOT NULL,max_storage INTEGER NOT NULL DEFAULT 524288000 CHECK(max_storage>0),on_expire TEXT NOT NULL DEFAULT 'delete' CHECK(on_expire IN ('delete','retain')),comments INTEGER NOT NULL DEFAULT 0 CHECK(comments IN (0,1)),next_comment INTEGER NOT NULL DEFAULT 1,closed_at INTEGER);
+        tx.execute_batch("CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,revision TEXT NOT NULL,current INTEGER NOT NULL DEFAULT 0,next INTEGER NOT NULL DEFAULT 1,auth TEXT NOT NULL,max_storage INTEGER NOT NULL DEFAULT 524288000 CHECK(max_storage>0),on_expire TEXT NOT NULL DEFAULT 'delete' CHECK(on_expire IN ('delete','retain')),comments INTEGER NOT NULL DEFAULT 0 CHECK(comments IN (0,1)),next_comment INTEGER NOT NULL DEFAULT 1,closed_at INTEGER,events INTEGER NOT NULL DEFAULT 0 CHECK(events IN (0,1)),next_event INTEGER NOT NULL DEFAULT 1 CHECK(next_event>0));
         CREATE TABLE versions(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,number INTEGER NOT NULL,PRIMARY KEY(project,number));
         CREATE TABLE expiry(project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,lifetime INTEGER NOT NULL CHECK(lifetime>0),expires_at INTEGER NOT NULL);
         CREATE TABLE comments(project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,number INTEGER NOT NULL,version INTEGER NOT NULL,path TEXT NOT NULL,selector TEXT NOT NULL,element_text TEXT NOT NULL,element_html TEXT NOT NULL,selected_text TEXT,viewport_width INTEGER NOT NULL,viewport_height INTEGER NOT NULL,body TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('open','resolved')),fixed_in INTEGER,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(project,number));
         CREATE INDEX expiry_time ON expiry(expires_at);
         PRAGMA user_version=6;")?;
+        tx.execute_batch(events::EVENTS_SCHEMA)?;
+        tx.execute_batch("PRAGMA user_version=7;")?;
+        tx.commit()?;
+    } else if version == 6 {
+        let tx = db.transaction()?;
+        tx.execute_batch("ALTER TABLE projects ADD COLUMN events INTEGER NOT NULL DEFAULT 0 CHECK(events IN (0,1));
+        ALTER TABLE projects ADD COLUMN next_event INTEGER NOT NULL DEFAULT 1 CHECK(next_event>0);
+        PRAGMA user_version=6;")?;
+        tx.execute_batch(events::EVENTS_SCHEMA)?;
+        tx.execute_batch("PRAGMA user_version=7;")?;
         tx.commit()?;
     }
     let admin = credential
@@ -183,6 +195,7 @@ struct Project {
     on_expire: ExpiryAction,
     comments: bool,
     next_comment: u64,
+    events: bool,
 }
 fn expiry_for(lifetime: Option<i64>) -> Result<Option<Expiry>> {
     let Some(lifetime) = lifetime else {
@@ -218,7 +231,7 @@ fn project(s: &Store, p: &str) -> std::result::Result<Project, ApiError> {
         .optional()?;
     let row =
         s.db.query_row(
-            "SELECT closed_at,name,revision,current,next,auth,max_storage,on_expire,comments,next_comment FROM projects WHERE id=?1",
+            "SELECT closed_at,name,revision,current,next,auth,max_storage,on_expire,comments,next_comment,events FROM projects WHERE id=?1",
             [p],
             |r| {
                 Ok((
@@ -232,6 +245,7 @@ fn project(s: &Store, p: &str) -> std::result::Result<Project, ApiError> {
                     r.get::<_, ExpiryAction>(7)?,
                     r.get::<_, bool>(8)?,
                     r.get::<_, u64>(9)?,
+                    r.get::<_, bool>(10)?,
                 ))
             },
         )
@@ -253,6 +267,7 @@ fn project(s: &Store, p: &str) -> std::result::Result<Project, ApiError> {
         on_expire: row.7,
         comments: row.8,
         next_comment: row.9,
+        events: row.10,
     })
 }
 fn auth(
@@ -310,6 +325,8 @@ struct NewProject {
     on_expire: Option<ExpiryAction>,
     #[serde(default)]
     comments: bool,
+    #[serde(default)]
+    events: bool,
 }
 async fn new_project(
     State(state): State<Shared>,
@@ -360,7 +377,7 @@ async fn new_project(
     let rev = id(12);
     let tx = s.db.transaction()?;
     tx.execute(
-        "INSERT INTO projects(id,name,revision,auth,max_storage,on_expire,comments) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        "INSERT INTO projects(id,name,revision,auth,max_storage,on_expire,comments,events) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         params![
             p,
             body.name,
@@ -369,6 +386,7 @@ async fn new_project(
             max_storage,
             on_expire,
             body.comments,
+            body.events,
         ],
     )?;
     if let Some(expiry) = expiry {
@@ -381,7 +399,7 @@ async fn new_project(
     s.quota_used = next_total;
     s.project_quota_used.insert(p.clone(), PROJECT_CHARGE);
     Ok(Json(
-        json!({"id":p,"url":format!("{}/s/{p}/",s.public_url),"expires_at":expiry.map(|e|e.expires_at),"expires_in_seconds":expiry.map(|e|e.lifetime),"max_storage_bytes":max_storage,"on_expire":on_expire,"comments":body.comments}),
+        json!({"id":p,"url":format!("{}/s/{p}/",s.public_url),"expires_at":expiry.map(|e|e.expires_at),"expires_in_seconds":expiry.map(|e|e.lifetime),"max_storage_bytes":max_storage,"on_expire":on_expire,"comments":body.comments,"events":body.events}),
     ))
 }
 #[derive(Default, Deserialize)]
@@ -422,7 +440,7 @@ fn project_list(s: &Store, closed: bool, now: i64) -> ApiResult {
     if closed {
         let mut q = s
             .db
-            .prepare("SELECT projects.id,projects.name,projects.current,projects.closed_at,expiry.lifetime,expiry.expires_at,projects.on_expire,projects.comments FROM projects LEFT JOIN expiry ON expiry.project=projects.id WHERE (projects.closed_at IS NOT NULL OR expiry.expires_at <= ?1) AND (expiry.expires_at IS NULL OR expiry.expires_at > ?1 OR projects.on_expire='retain') ORDER BY projects.id")?;
+            .prepare("SELECT projects.id,projects.name,projects.current,projects.closed_at,expiry.lifetime,expiry.expires_at,projects.on_expire,projects.comments,projects.events FROM projects LEFT JOIN expiry ON expiry.project=projects.id WHERE (projects.closed_at IS NOT NULL OR expiry.expires_at <= ?1) AND (expiry.expires_at IS NULL OR expiry.expires_at > ?1 OR projects.on_expire='retain') ORDER BY projects.id")?;
         let rows = q
             .query_map([now], |r| {
                 let expires_at: Option<i64> = r.get(5)?;
@@ -437,7 +455,8 @@ fn project_list(s: &Store, closed: bool, now: i64) -> ApiResult {
                     "expires_in_seconds": r.get::<_, Option<i64>>(4)?,
                     "expires_at": expires_at,
                     "on_expire": r.get::<_, ExpiryAction>(6)?,
-                    "comments": r.get::<_, bool>(7)?
+                    "comments": r.get::<_, bool>(7)?,
+                    "events": r.get::<_, bool>(8)?
                 }))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -445,7 +464,7 @@ fn project_list(s: &Store, closed: bool, now: i64) -> ApiResult {
     }
     let mut q = s
         .db
-        .prepare("SELECT projects.id,projects.name,projects.current,expiry.lifetime,expiry.expires_at,projects.on_expire,projects.comments FROM projects LEFT JOIN expiry ON expiry.project=projects.id WHERE projects.closed_at IS NULL AND (expiry.expires_at IS NULL OR expiry.expires_at > ?1) ORDER BY projects.id")?;
+        .prepare("SELECT projects.id,projects.name,projects.current,expiry.lifetime,expiry.expires_at,projects.on_expire,projects.comments,projects.events FROM projects LEFT JOIN expiry ON expiry.project=projects.id WHERE projects.closed_at IS NULL AND (expiry.expires_at IS NULL OR expiry.expires_at > ?1) ORDER BY projects.id")?;
     let rows = q
         .query_map([now], |r| {
             Ok(json!({
@@ -455,7 +474,8 @@ fn project_list(s: &Store, closed: bool, now: i64) -> ApiResult {
                 "expires_in_seconds":r.get::<_,Option<i64>>(3)?,
                 "expires_at":r.get::<_,Option<i64>>(4)?,
                 "on_expire":r.get::<_,ExpiryAction>(5)?,
-                "comments":r.get::<_,bool>(6)?
+                "comments":r.get::<_,bool>(6)?,
+                "events":r.get::<_,bool>(7)?
             }))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -505,6 +525,7 @@ struct ResumeState {
     closed_at: Option<i64>,
     version: u64,
     comments: bool,
+    events: bool,
     on_expire: ExpiryAction,
     lifetime: Option<i64>,
     expires_at: Option<i64>,
@@ -530,7 +551,7 @@ async fn resume_project(
     let row: Option<ResumeState> = s
         .db
         .query_row(
-            "SELECT projects.closed_at,projects.current,projects.comments,projects.on_expire,expiry.lifetime,expiry.expires_at FROM projects LEFT JOIN expiry ON expiry.project=projects.id WHERE projects.id=?1",
+            "SELECT projects.closed_at,projects.current,projects.comments,projects.on_expire,expiry.lifetime,expiry.expires_at,projects.events FROM projects LEFT JOIN expiry ON expiry.project=projects.id WHERE projects.id=?1",
             [&p],
             |r| {
                 Ok(ResumeState {
@@ -540,6 +561,7 @@ async fn resume_project(
                     on_expire: r.get(3)?,
                     lifetime: r.get(4)?,
                     expires_at: r.get(5)?,
+                    events: r.get(6)?,
                 })
             },
         )
@@ -548,6 +570,7 @@ async fn resume_project(
         closed_at,
         version,
         comments,
+        events,
         on_expire,
         lifetime: old_lifetime,
         expires_at: old_expires_at,
@@ -600,11 +623,12 @@ async fn resume_project(
         "expires_in_seconds": lifetime,
         "expires_at": expires_at,
         "on_expire": on_expire,
-        "comments": comments
+        "comments": comments,
+        "events": events
     })))
 }
 fn summary(s: &Store, p: &str, row: &Project) -> Value {
-    json!({"project":p,"expires_at":row.expiry.map(|e|e.expires_at),"expires_in_seconds":row.expiry.map(|e|e.lifetime),"max_storage_bytes":row.max_storage,"on_expire":row.on_expire,"name":row.name,"revision":row.revision,"version":row.current,"url":format!("{}/s/{p}/",s.public_url),"version_url":if row.current==0 {Value::Null}else{json!(format!("{}/s/{p}/versions/{}/",s.public_url,row.current))}})
+    json!({"project":p,"expires_at":row.expiry.map(|e|e.expires_at),"expires_in_seconds":row.expiry.map(|e|e.lifetime),"max_storage_bytes":row.max_storage,"on_expire":row.on_expire,"name":row.name,"revision":row.revision,"version":row.current,"url":format!("{}/s/{p}/",s.public_url),"version_url":if row.current==0 {Value::Null}else{json!(format!("{}/s/{p}/versions/{}/",s.public_url,row.current))},"events":row.events})
 }
 #[derive(Clone, Copy)]
 enum CommentStatus {
@@ -1461,6 +1485,7 @@ struct PatchProject {
     max_storage: Option<String>,
     on_expire: Option<ExpiryAction>,
     comments: Option<bool>,
+    events: Option<bool>,
 }
 async fn config(
     State(state): State<Shared>,
@@ -1477,9 +1502,10 @@ async fn config(
         && body.max_storage.is_none()
         && body.on_expire.is_none()
         && body.comments.is_none()
+        && body.events.is_none()
     {
         return Err(bad(
-            "specify name, auth, expires_in, max_storage, on_expire, or comments",
+            "specify name, auth, expires_in, max_storage, on_expire, comments, or events",
         ));
     }
     let mut access = row.access;
@@ -1505,6 +1531,7 @@ async fn config(
     let update_expiry = body.expires_in.is_some();
     let on_expire = body.on_expire.unwrap_or(row.on_expire);
     let comments = body.comments.unwrap_or(row.comments);
+    let events = body.events.unwrap_or(row.events);
     let expiry = match body.expires_in {
         None => row.expiry,
         Some(v) => expiry_for(crate::expiry::duration(&v).map_err(|_| bad("invalid expires_in"))?)
@@ -1512,13 +1539,14 @@ async fn config(
     };
     let tx = s.db.transaction()?;
     tx.execute(
-        "UPDATE projects SET name=?1,auth=?2,max_storage=?3,on_expire=?4,comments=?5 WHERE id=?6",
+        "UPDATE projects SET name=?1,auth=?2,max_storage=?3,on_expire=?4,comments=?5,events=?6 WHERE id=?7",
         params![
             name,
             serde_json::to_string(&access)?,
             max_storage,
             on_expire,
             comments,
+            events,
             p,
         ],
     )?;
@@ -1533,7 +1561,7 @@ async fn config(
     }
     tx.commit()?;
     Ok(Json(
-        json!({"project":p,"updated":true,"expires_at":expiry.map(|e|e.expires_at),"expires_in_seconds":expiry.map(|e|e.lifetime),"max_storage_bytes":max_storage,"on_expire":on_expire,"comments":comments}),
+        json!({"project":p,"updated":true,"expires_at":expiry.map(|e|e.expires_at),"expires_in_seconds":expiry.map(|e|e.lifetime),"max_storage_bytes":max_storage,"on_expire":on_expire,"comments":comments,"events":events}),
     ))
 }
 fn access_summary(rule: &StoredRule, admin: bool) -> Value {
@@ -1551,6 +1579,7 @@ async fn info(State(state): State<Shared>, Path(p): Path<String>, h: HeaderMap) 
     let row = project(&s, &p)?;
     let mut result = summary(&s, &p, &row);
     result["comments"] = json!(row.comments);
+    result["events"] = json!(row.events);
     result["open_comments"] = json!(open_comment_count(&s.db, &p)?);
     let mut total_bytes = 0u64;
     let mut current_bytes = 0u64;
@@ -1789,11 +1818,15 @@ fn static_file(state: Shared, p: String, path: String, h: HeaderMap) -> Response
     let content_type = mime_guess::from_path(&path)
         .first_or_octet_stream()
         .to_string();
-    let data = if row.comments && content_type == "text/html" {
-        inject_comment_script(data, &p, n, &path)
-    } else {
-        data
-    };
+    let mut data = data;
+    if content_type == "text/html" {
+        if row.events {
+            data = events::inject_events_meta(data, &p, n);
+        }
+        if row.comments {
+            data = inject_comment_script(data, &p, n, &path);
+        }
+    }
     (
         [
             ("content-type", content_type),
@@ -1964,6 +1997,7 @@ pub async fn serve(
         .route("/api/projects/{p}/close", post(close_project))
         .route("/api/projects/{p}/resume", post(resume_project))
         .route("/api/projects/{p}/comments", get(publisher_comments))
+        .route("/api/projects/{p}/events", get(events::publisher_events))
         .route(
             "/api/projects/{p}/comments/{n}",
             patch(publisher_patch_comment),
@@ -1984,6 +2018,11 @@ pub async fn serve(
         )
         .route("/api/projects/{p}/current", axum::routing::put(rollback))
         .route("/s/{p}/_sss/comments.js", get(viewer_comments_js))
+        .route(
+            "/s/{p}/versions/{n}/_sss/events",
+            post(events::create_viewer_event)
+                .layer(DefaultBodyLimit::max(events::MAX_EVENT_BODY_BYTES)),
+        )
         .route(
             "/s/{p}/_sss/comments",
             get(viewer_comments).post(create_viewer_comment),
@@ -2152,7 +2191,7 @@ mod tests {
 
     #[test]
     fn rejects_other_store_formats_without_changing_data() {
-        for version in [0, 1, 2, 3, 4, 5, 7] {
+        for version in [0, 1, 2, 3, 4, 5, 8] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("sss.db");
             let db = Connection::open(&path).unwrap();
@@ -2167,7 +2206,7 @@ mod tests {
             let error = open(dir.path(), "http://localhost:8080", None)
                 .err()
                 .unwrap();
-            assert!(error.to_string().contains("expected format 6"));
+            assert!(error.to_string().contains("expected format 7"));
             assert_eq!(fs::read(&path).unwrap(), before);
         }
     }
