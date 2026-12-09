@@ -7,13 +7,15 @@ Shared server credentials authorize administration and access to active projects
 | Method | Path | Body / result | Authentication |
 |---|---|---|---|
 | GET | `/health` | `status`, `version` | None |
-| POST | `/api/projects` | Optional `name`, `auth`, `expires_in`, `max_storage`, `on_expire`, `comments`; returns `id`, `url`, `expires_in_seconds`, `expires_at`, `max_storage_bytes`, `on_expire`, `comments` | Shared |
-| GET | `/api/projects` | `projects` array with `id`, `name`, `version`, `expires_in_seconds`, `expires_at`, `on_expire`, `comments`; `?closed=true` includes closed and retained expired projects | Shared |
+| POST | `/api/projects` | Optional `name`, `auth`, `expires_in`, `max_storage`, `on_expire`, `comments`, `events`; returns `id`, `url`, `expires_in_seconds`, `expires_at`, `max_storage_bytes`, `on_expire`, `comments`, `events` | Shared |
+| GET | `/api/projects` | `projects` array with `id`, `name`, `version`, `expires_in_seconds`, `expires_at`, `on_expire`, `comments`, `events`; `?closed=true` includes closed and retained expired projects | Shared |
 | POST | `/api/projects/{id}/close` | No body; returns `project`, `state`, `closed_at`, `changed` | Shared |
-| POST | `/api/projects/{id}/resume` | Optional `expires_in`; returns `project`, `state`, `changed`, `url`, `version`, `version_url`, `expires_in_seconds`, `expires_at`, `on_expire`, `comments` | Shared |
-| GET | `/api/projects/{id}` | Metadata, current file count/bytes, total storage_bytes, quota_used_bytes, max_storage_bytes, auth modes, `expires_in_seconds`, `expires_at`, `on_expire`, `comments`, `open_comments` | Edit |
+| POST | `/api/projects/{id}/resume` | Optional `expires_in`; returns `project`, `state`, `changed`, `url`, `version`, `version_url`, `expires_in_seconds`, `expires_at`, `on_expire`, `comments`, `events` | Shared |
+| GET | `/api/projects/{id}` | Metadata, current file count/bytes, total storage_bytes, quota_used_bytes, max_storage_bytes, auth modes, `expires_in_seconds`, `expires_at`, `on_expire`, `comments`, `events`, `open_comments` | Edit |
 | GET | `/api/projects/{id}/manifest` | Current metadata and file hashes | Edit |
-| PATCH | `/api/projects/{id}` | Optional `name`, `auth.view`, `auth.write`, `expires_in`, `max_storage`, `on_expire`, `comments`; returns `expires_in_seconds`, `expires_at`, `max_storage_bytes`, `on_expire`, `comments` | Shared |
+| PATCH | `/api/projects/{id}` | Optional `name`, `auth.view`, `auth.write`, `expires_in`, `max_storage`, `on_expire`, `comments`, `events`; returns `expires_in_seconds`, `expires_at`, `max_storage_bytes`, `on_expire`, `comments`, `events` | Shared |
+| GET | `/api/projects/{id}/events?after=17` | Fetch the next batch of viewer events | Edit |
+| POST | `/s/{id}/versions/{n}/_sss/events` | Submit an answer to a question in this version | View |
 | GET | `/api/projects/{id}/comments?status=open\|resolved\|all` | `project`, `current`, `comments_enabled`, `open`, filtered `comments` | Edit |
 | PATCH | `/api/projects/{id}/comments/{n}` | Update comment `status`, `fixed_in`, and/or `body`; returns the comment | Edit |
 | GET | `/api/status` | Server version, authentication_required, default_expires_in_seconds, default_view_auth, quota_used_bytes, max_total_storage_bytes, default_on_expire | Shared |
@@ -86,6 +88,31 @@ PATCH accepts at least one of `status` (`open` or `resolved`), `fixed_in` (an ex
 Viewer POST, PATCH, and DELETE reject a present `Sec-Fetch-Site` other than `same-origin`, or a present `Origin` whose host and port differ from `Host`, with 403. These requests require `application/json`.
 
 On project creation, an omitted `auth.view` uses the server's `default_view_auth` setting (`inherit` unless configured as `none`). This also applies when `auth` contains only `write`. An explicit viewing rule always wins, including `inherit`. An omitted `auth.write` remains `inherit`. The resolved rules are stored with the project; server default changes never reinterpret existing rules. PATCH continues to preserve omitted rules.
+
+## Viewer events
+
+Create or configure a project with the boolean `events` setting (default false). Include a UTF-8 `sss-events.json` at the root of the published snapshot:
+
+```json
+{
+  "questions": {
+    "palette": {"choices": ["indigo", "pine"]},
+    "lines": {"min": 8, "max": 48}
+  }
+}
+```
+
+HTML served with events enabled includes `<meta name="sss-events-url" content="/s/{id}/versions/{n}/_sss/events">`. Use this URL for both current and fixed-version pages. The endpoint authorizes viewing access and validates the answer against that exact snapshot. Send `Content-Type: application/json` with `{"question":"palette","value":"indigo","client_id":"click-123"}`. Use one client ID per intended submission. A retry of the same answer for that question, project and version returns the same success (204). Reusing the ID with a different answer returns 409.
+
+Requests are limited to 4 KiB and manifests to 64 KiB. Each question declares either a nonempty list of scalar choices or an inclusive finite numeric range. The server accepts at most 60 new answers per rolling minute and 1,000 stored answers per project, and 100,000 stored answers across the server. Duplicate retries do not consume another slot.
+
+Fetch `/api/projects/{id}/events?after=17` with editing access. The server always responds immediately. It returns up to 100 events in increasing ID order. Example:
+
+```json
+{"events":[{"id":18,"version":3,"question":"palette","value":"indigo"}],"next":18}
+```
+
+The cursor is exclusive and project-specific. An empty batch echoes the requested cursor in `next`. Treat viewer submissions as input from a holder of viewing access; the endpoint provides no individual identity or proof of a human click. All projects on one host use the same browser origin. Posting and reading both require an open, unexpired project with events enabled. Neither operation extends its lifetime. Disabling events suspends access.
 
 ## Expiration and Settings
 

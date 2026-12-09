@@ -114,6 +114,8 @@ def exercise(shared):
                 assert request('/api/projects', 'POST', {})[0] == 401
                 assert request('/api/projects')[0] == 401
                 assert 'SSS_BASIC_AUTH' in cli('new', credential=None, ok=False)
+            from events import exercise_events
+            exercise_events(cli, request, work, shared)
             delete_expired = cli('new', '--expires-in', '1s', '--on-expire', 'delete')['id']
             time.sleep(1.1)
             status, payload = request(f'/api/projects/{delete_expired}/resume', 'POST', credential=shared)

@@ -48,7 +48,7 @@ SQLite records project policy, current version, the next version number, and ret
 
 Back up the entire data directory while the service is stopped. Restore it with its original permissions. Delete obsolete versions to reclaim disk, or configure expiration with `on_expire=delete`. Current versions cannot be deleted. Expiration with `retain` does not reclaim storage. Retained expired content and its project, version, directory, and file reserves continue to count against the server quota after restart. Expiration with `delete` releases those charges only after successful cleanup.
 
-The server creates new SQLite stores in format 6 and requires format 6 when opening an existing store. Startup rejects other formats before project cleanup.
+The server creates SQLite stores in format 7 and upgrades format 6 at startup with viewer events disabled on existing projects. Older servers reject the upgraded store. Back up a stopped server before upgrading if you may need to roll back.
 
 ## Updating
 
