@@ -153,11 +153,14 @@ sss diff ./public --project a1b2c3
 ```sh
 sss comments --project ID
 sss comments --project ID --status all
-sss comments resolve 12 --project ID --fixed-in 4
-sss comments reopen 12 --project ID
+sss comments reply 12 --project ID --body "Shortened the title in v4."
+sss comments resolve 12 --project ID --fixed-in 4 --message "Fixed in v4."
+sss comments reopen 12 --project ID --message "Still wraps on mobile."
+sss comments delete 12 --project ID --reply 3
+sss comments delete 12 --project ID
 ```
 
-Bare `sss comments` lists open comments. `--status` accepts `open`, `resolved`, or `all`. Resolving with `--fixed-in` records the published version that contains the fix; without it, `fixed_in` is null. Reopening clears `fixed_in`. Listing and updating comments require project editing access and continue to work while comments are disabled. Viewer comments are disabled by default and can be enabled or disabled with `sss config --project ID --comments on|off`.
+Bare `sss comments` lists open threads, each with its `replies`. `--status` accepts `open`, `resolved`, or `all`. `reply`, `resolve`, and `reopen` post as `Publisher` unless `--author` names someone else. Resolving with `--fixed-in` records the published version that contains the fix; without it, `fixed_in` is null. `--message` leaves text with the resolve or re-open entry. Reopening clears `fixed_in`. `delete` removes a thread with all its replies, or one reply with `--reply`. Listing and updating comments require project editing access and continue to work while comments are disabled. Viewer comments are disabled by default and can be enabled or disabled with `sss config --project ID --comments on|off`.
 
 `doctor` reports the selected upstream, client/server versions, reachability, authentication checks, and an `update` object containing `cli`, `server`, `latest`, `checked_at`, and `source` (`server`, `cache`, `cli`, or `null`). `checked_at` is Unix seconds for the check result shown; when `source` is `server`, the CLI reads `X-SSS-Latest-Checked-At` even when checking a project with project-only credentials. Without a project it checks shared administration access; with `--project` it checks editing access to that project. It makes no changes and exits nonzero when a check fails.
 
@@ -222,4 +225,4 @@ JSON configuration accepts `"on_expire": "delete"` or `"on_expire": "retain"`. C
 
 Cleanup runs on startup and every 30 seconds and removes only expired projects with `on_expire=delete`; failed filesystem cleanup is retried. Retained expired projects and their metadata and version reserves remain charged against the server quota after restart. Use `info` or `list` to inspect `on_expire` and deadlines before they expire. `doctor` without a project reports `default_on_expire` and `default_expires_in_seconds` in its server administration check.
 
-The server creates SQLite stores in format 7 and upgrades format 6 at startup with viewer events disabled on existing projects. Older servers reject the upgraded store. Back up a stopped server before upgrading if you may need to roll back.
+The server creates SQLite stores in format 8 and upgrades formats 6 and 7 at startup. The upgrade disables viewer events on existing projects and turns existing comments into anonymous threads that only the publisher can edit or delete. Older servers reject the upgraded store. Back up a stopped server before upgrading if you may need to roll back.

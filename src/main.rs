@@ -143,14 +143,40 @@ pub enum Command {
 }
 #[derive(Subcommand)]
 pub enum CommentAction {
-    /// Resolve a comment after publishing its fix.
+    /// Reply in a comment thread.
+    Reply {
+        number: u64,
+        #[arg(long)]
+        body: String,
+        /// Name shown on the reply (default: Publisher).
+        #[arg(long)]
+        author: Option<String>,
+    },
+    /// Resolve a comment thread after publishing its fix.
     Resolve {
         number: u64,
         #[arg(long)]
         fixed_in: Option<u64>,
+        /// Text left in the thread with the resolution.
+        #[arg(long)]
+        message: Option<String>,
+        #[arg(long)]
+        author: Option<String>,
     },
-    /// Reopen a comment.
-    Reopen { number: u64 },
+    /// Reopen a comment thread.
+    Reopen {
+        number: u64,
+        #[arg(long)]
+        message: Option<String>,
+        #[arg(long)]
+        author: Option<String>,
+    },
+    /// Delete a comment thread, or one reply with --reply.
+    Delete {
+        number: u64,
+        #[arg(long)]
+        reply: Option<u64>,
+    },
 }
 #[derive(Clone, Copy, ValueEnum)]
 pub enum CommentFilter {

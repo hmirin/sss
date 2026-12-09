@@ -17,7 +17,9 @@ Shared server credentials authorize administration and access to active projects
 | GET | `/api/projects/{id}/events?after=17` | Fetch the next batch of viewer events | Edit |
 | POST | `/s/{id}/versions/{n}/_sss/events` | Submit an answer to a question in this version | View |
 | GET | `/api/projects/{id}/comments?status=open\|resolved\|all` | `project`, `current`, `comments_enabled`, `open`, filtered `comments` | Edit |
-| PATCH | `/api/projects/{id}/comments/{n}` | Update comment `status`, `fixed_in`, and/or `body`; returns the comment | Edit |
+| PATCH, DELETE | `/api/projects/{id}/comments/{n}` | Update `status`, `fixed_in`, `body`, with optional `reply` and `author`; or delete the thread | Edit |
+| POST | `/api/projects/{id}/comments/{n}/replies` | Reply with `body` and optional `author` (default `Publisher`); returns the thread | Edit |
+| PATCH, DELETE | `/api/projects/{id}/comments/{n}/replies/{r}` | Edit a reply's `body`, or delete it | Edit |
 | GET | `/api/status` | Server version, authentication_required, default_expires_in_seconds, default_view_auth, quota_used_bytes, max_total_storage_bytes, default_on_expire | Shared |
 | GET | `/api/projects/{id}/versions/{n}/files/{path}` | Raw snapshot file bytes for diff | Edit |
 | POST | `/api/projects/{id}/versions` | Publish a snapshot; returns `expires_at` and `open_comments`; see below | Edit |
@@ -27,7 +29,9 @@ Shared server credentials authorize administration and access to active projects
 | DELETE | `/api/projects/{id}` | Delete project and all snapshots | Edit |
 | GET | `/s/{id}/_sss/comments.js` | Injected comment UI script | View |
 | GET, POST | `/s/{id}/_sss/comments` | List all comments; create a comment | View |
-| PATCH, DELETE | `/s/{id}/_sss/comments/{n}` | Update or delete one comment | View |
+| PATCH, DELETE | `/s/{id}/_sss/comments/{n}` | Update a thread, or delete one the caller wrote | View |
+| POST | `/s/{id}/_sss/comments/{n}/replies` | Reply to a thread | View |
+| PATCH, DELETE | `/s/{id}/_sss/comments/{n}/replies/{r}` | Edit or delete a reply the caller wrote | View |
 
 ## Version Headers and Update Status
 
@@ -71,21 +75,27 @@ When a project's `comments` setting is true, HTML responses receive a script tag
 
 ### Comments
 
-Viewer endpoints use the same viewing authentication and expiration gate as static files. The comments script and viewer APIs also require comments to be enabled. Viewer GET returns all comments in number order. POST creates an open comment and returns 201. Its JSON body has `version`, `path`, `selector`, `element_text`, `element_html`, `selected_text`, `viewport: {"width":390,"height":844}`, and `body`. `version` must exist; `path` must be a valid publish path. Character limits are selector 1–1000, element_text 0–500, element_html 0–2000, selected_text null or 1–1000, and trimmed body 1–4000. Viewport width and height must each be integers from 1 to 100000. Unknown fields and invalid values return 400. The body is trimmed before storage.
+Each comment is a thread: the first comment, then its replies and its resolve and re-open history.
 
-Each comment response has the same shape:
+Viewer endpoints use the same viewing authentication and expiration gate as static files. The comments script and viewer APIs also require comments to be enabled. Viewer writes identify the browser with an `X-SSS-Comment-Key` header of 32–128 characters from `A-Z a-z 0-9 - _`. The server stores only its SHA-256 hash. A viewer may edit or delete only the comments and replies written with the same key. Any viewer may reply, resolve, or re-open. The publisher may do all of these to any entry. Viewer GET marks the caller's entries with `mine`; publisher responses omit it.
+
+Viewer GET returns all threads in number order. POST creates an open thread and returns 201. Its JSON body has `version`, `path`, `selector`, `element_text`, `element_html`, `selected_text`, `viewport: {"width":390,"height":844}`, `author`, and `body`. `version` must exist; `path` must be a valid publish path. Character limits are selector 1–1000, element_text 0–500, element_html 0–2000, selected_text null or 1–1000, author 1–60 after collapsing whitespace, and trimmed body 1–4000. Viewport width and height must each be integers from 1 to 100000. Unknown fields and invalid values return 400.
+
+Every write returns the whole thread:
 
 ```json
-{"number":1,"version":2,"path":"index.html","selector":"main > h1:nth-of-type(1)","element_text":"Title","element_html":"<h1>Title</h1>","selected_text":null,"viewport":{"width":390,"height":844},"body":"Please adjust this title.","status":"open","fixed_in":null,"created_at":1764460800,"updated_at":1764460800}
+{"number":1,"version":2,"path":"index.html","selector":"main > h1:nth-of-type(1)","element_text":"Title","element_html":"<h1>Title</h1>","selected_text":null,"viewport":{"width":390,"height":844},"author":{"name":"Ada","publisher":false},"body":"Please adjust this title.","status":"resolved","fixed_in":3,"created_at":1764460800,"updated_at":1764464400,"edited_at":null,"mine":true,
+ "replies":[{"id":1,"kind":"reply","author":{"name":"Publisher","publisher":true},"body":"Shortened in v3.","fixed_in":null,"created_at":1764462000,"edited_at":null,"mine":false},
+            {"id":2,"kind":"resolved","author":{"name":"Ada","publisher":false},"body":"","fixed_in":3,"created_at":1764464400,"edited_at":null,"mine":true}]}
 ```
 
-Timestamps are Unix seconds. Comment numbers increase for the lifetime of the project and are not reused after deletion. Comments do not count against storage quotas; each project can hold at most 1000 comments, after which creation returns 507 `comment limit reached`. Deleting a project also deletes its comments.
+Timestamps are Unix seconds. `updated_at` is the last activity in the thread. `edited_at` is set when a body is edited. Threads created before format 8 have an empty author name and no key, so only the publisher can edit or delete them. Thread numbers increase for the lifetime of the project and are not reused after deletion. Comments do not count against storage quotas. Each project can hold at most 1000 threads and 5000 replies, and each thread at most 200 replies; past these limits creation returns 507. Deleting a thread deletes its replies, and deleting a project deletes its comments.
 
-Publisher listing requires project editing access and works whether comments are enabled or not. The status filter defaults to `open`; accepted values are `open`, `resolved`, and `all`. The response's `open` field always counts every open comment, regardless of the filter. Publisher PATCH uses the same update rules as viewer PATCH.
+Publisher listing requires project editing access and works whether comments are enabled or not. The status filter defaults to `open`; accepted values are `open`, `resolved`, and `all`. The response's `open` field always counts every open thread, regardless of the filter.
 
-PATCH accepts at least one of `status` (`open` or `resolved`), `fixed_in` (an existing version number or null), and `body` (trimmed, 1–4000 characters). `fixed_in` must be null unless the resulting status is resolved. Opening a comment clears `fixed_in`; resolving without a supplied version stores null. Every update sets `updated_at`. DELETE returns `{"deleted":true,"number":1}`; an unknown number returns 404.
+PATCH on a thread accepts at least one of `status` (`open` or `resolved`), `fixed_in` (an existing version number or null), and `body` (trimmed, 1–4000 characters, author only). `fixed_in` must be null unless the resulting status is resolved. Opening a thread clears `fixed_in`; resolving without a supplied version stores null. A status change appends a `resolved` or `reopened` entry by `author`, which viewers must send. The optional `reply` (0–4000 characters) becomes that entry's text, and is rejected without a status change. Reply POST takes `body` (1–4000) and `author`; replies of kind `reply` need a nonempty body on edit, status entries may be empty. Entry ids count up within a thread. DELETE returns `{"deleted":true,"number":1}`, or with `"reply":2` for a reply. An unknown number returns 404; another viewer's entry returns 403.
 
-Viewer POST, PATCH, and DELETE reject a present `Sec-Fetch-Site` other than `same-origin`, or a present `Origin` whose host and port differ from `Host`, with 403. These requests require `application/json`.
+Viewer POST, PATCH, and DELETE, including reply routes, reject a present `Sec-Fetch-Site` other than `same-origin`, or a present `Origin` whose host and port differ from `Host`, with 403. These requests require `application/json`.
 
 On project creation, an omitted `auth.view` uses the server's `default_view_auth` setting (`inherit` unless configured as `none`). This also applies when `auth` contains only `write`. An explicit viewing rule always wins, including `inherit`. An omitted `auth.write` remains `inherit`. The resolved rules are stored with the project; server default changes never reinterpret existing rules. PATCH continues to preserve omitted rules.
 

@@ -487,11 +487,34 @@ pub async fn run(cli: &Cli) -> Result<()> {
                         )
                         .await?
                 }
-                Some(CommentAction::Resolve { number, fixed_in }) => {
+                Some(CommentAction::Reply {
+                    number,
+                    body,
+                    author,
+                }) => {
+                    let mut request = json!({"body":body});
+                    if let Some(author) = author {
+                        request["author"] = json!(author);
+                    }
+                    client
+                        .call(
+                            Method::POST,
+                            &format!("/api/projects/{project}/comments/{number}/replies"),
+                            Some(request),
+                        )
+                        .await?
+                }
+                Some(CommentAction::Resolve {
+                    number,
+                    fixed_in,
+                    message,
+                    author,
+                }) => {
                     let mut body = json!({"status":"resolved"});
                     if let Some(version) = fixed_in {
                         body["fixed_in"] = json!(version);
                     }
+                    status_message(&mut body, message, author);
                     client
                         .call(
                             Method::PATCH,
@@ -500,14 +523,29 @@ pub async fn run(cli: &Cli) -> Result<()> {
                         )
                         .await?
                 }
-                Some(CommentAction::Reopen { number }) => {
+                Some(CommentAction::Reopen {
+                    number,
+                    message,
+                    author,
+                }) => {
+                    let mut body = json!({"status":"open"});
+                    status_message(&mut body, message, author);
                     client
                         .call(
                             Method::PATCH,
                             &format!("/api/projects/{project}/comments/{number}"),
-                            Some(json!({"status":"open"})),
+                            Some(body),
                         )
                         .await?
+                }
+                Some(CommentAction::Delete { number, reply }) => {
+                    let path = match reply {
+                        Some(id) => {
+                            format!("/api/projects/{project}/comments/{number}/replies/{id}")
+                        }
+                        None => format!("/api/projects/{project}/comments/{number}"),
+                    };
+                    client.call(Method::DELETE, &path, None).await?
                 }
             }
         }
@@ -815,6 +853,15 @@ async fn diff(c: &Client, p: &str, local: BTreeMap<String, Vec<u8>>) -> Result<V
         bail!("revision changed; retry diff");
     }
     Ok(json!({"project":p,"version":version,"revision":m["revision"],"changes":changes}))
+}
+
+fn status_message(body: &mut Value, message: &Option<String>, author: &Option<String>) {
+    if let Some(message) = message {
+        body["reply"] = json!(message);
+    }
+    if let Some(author) = author {
+        body["author"] = json!(author);
+    }
 }
 
 #[cfg(test)]
