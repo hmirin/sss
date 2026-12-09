@@ -112,7 +112,7 @@ Fetch `/api/projects/{id}/events?after=17` with editing access. The server alway
 {"events":[{"id":18,"version":3,"question":"palette","value":"indigo"}],"next":18}
 ```
 
-The cursor is exclusive and project-specific. An empty batch echoes the requested cursor in `next`. Treat viewer submissions as input from a holder of viewing access; the endpoint provides no individual identity or proof of a human click. All projects on one host use the same browser origin. Posting and reading both require an open, unexpired project with events enabled. Neither operation extends its lifetime. Disabling events suspends access.
+The cursor is exclusive and project-specific. An empty batch echoes the requested cursor in `next`. Treat viewer submissions as input from a holder of viewing access; the endpoint provides no individual identity or proof of a human click. All projects on one host use the same browser origin. Posting and reading both require an open, unexpired project with events enabled. Neither operation extends its lifetime. Disabling events suspends access. Events belong to the project: deleting an old snapshot leaves its collected answers available to the publisher, and deleting the project removes all its answers. The event count limits are separate from file storage quotas.
 
 ## Expiration and Settings
 

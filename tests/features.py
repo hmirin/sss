@@ -408,7 +408,7 @@ def exercise_features(binary):
                     db.execute(f'PRAGMA user_version={version}')
                 result = subprocess.run([binary, 'serve', '--data-dir', str(data)],
                                         env=env, text=True, capture_output=True, timeout=5)
-                assert result.returncode != 0 and 'format' in result.stderr
+                assert result.returncode != 0 and 'expected format 7' in result.stderr
                 assert stored() == before
                 with sqlite3.connect(data/'sss.db') as db:
                     assert db.execute('PRAGMA user_version').fetchone()[0] == version
