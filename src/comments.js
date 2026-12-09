@@ -59,15 +59,21 @@
     .btn:disabled { opacity: .5; cursor: default; }
     .err { color: #b42318; font-size: 12px; margin-right: auto; }
     .panel { position: fixed; right: 16px; bottom: 72px; width: min(360px, calc(100vw - 32px)); max-height: min(70vh, 560px); overflow: auto; }
-    .panel h2 { font-size: 14px; margin: 0; padding: 12px 14px; border-bottom: 1px solid #e3dfd6; position: sticky; top: 0; background: #fff; border-radius: 10px 10px 0 0; }
+    .tabs { display: flex; gap: 4px; padding: 8px 10px 0; border-bottom: 1px solid #e3dfd6; position: sticky; top: 0; background: #fff; border-radius: 10px 10px 0 0; }
+    .tab { border: 0; background: transparent; color: #6b675f; padding: 6px 8px 8px; font-size: 13px; font-weight: 600; border-bottom: 2px solid transparent; margin-bottom: -1px; display: flex; align-items: center; gap: 6px; }
+    .tab[aria-selected="true"] { color: #1c1b19; border-bottom-color: #e8590c; }
+    .tab .n { background: #efece6; color: #6b675f; border-radius: 999px; min-width: 20px; padding: 0 6px; font-size: 11px; line-height: 18px; text-align: center; }
+    .tab[aria-selected="true"] .n { background: #e8590c; color: #fff; }
     .item { padding: 12px 14px; border-bottom: 1px solid #e3dfd6; }
     .item:last-child { border-bottom: 0; }
+    .item.active { animation: active 1.6s ease-out; }
+    @keyframes active { 0%, 40% { background: #fff1e6; } 100% { background: transparent; } }
     .head { display: flex; gap: 8px; align-items: center; font-size: 12px; color: #6b675f; }
     .num { background: #e8590c; color: #fff; border-radius: 999px; min-width: 20px; line-height: 20px; text-align: center; font-weight: 700; }
     .item.done .num, .item.lost .num { background: #8a877f; }
     .item .quote { border-left-color: #e3dfd6; margin: 6px 0; }
     .body { margin: 4px 0 8px; overflow-wrap: anywhere; white-space: pre-wrap; }
-    .item.done .body { color: #6b675f; text-decoration: line-through; }
+    .item.done .body { color: #6b675f; }
     .note { font-size: 12px; color: #9a5a00; background: #fff6e0; border-radius: 5px; padding: 3px 7px; display: inline-block; margin-bottom: 8px; }
     .acts { display: flex; gap: 6px; flex-wrap: wrap; }
     .empty { padding: 18px 14px; color: #6b675f; font-size: 13px; }
@@ -77,7 +83,7 @@
       .panel { left: 8px; right: 8px; width: auto; }
       .label { display: none; }
     }
-    @media (prefers-reduced-motion: reduce) { .flash { animation: none; } }
+    @media (prefers-reduced-motion: reduce) { .flash, .item.active { animation: none; } }
   `;
 
   const host = document.createElement("sss-comments");
@@ -109,6 +115,7 @@
 
   let comments = [];
   let commenting = false;
+  let tab = "open";
   let draft = null;
   let menuTarget = null;
   let lastSelection = null;
@@ -182,7 +189,14 @@
       pin.style.top = `${r.top}px`;
       pin.addEventListener("click", (e) => {
         e.stopPropagation();
+        setMode(false);
         showPanel(true);
+        if (tab !== c.status) {
+          tab = c.status;
+          renderPanel();
+        }
+        focusItem(c.number);
+        placeHighlight(el, true);
       });
       ui.pins.appendChild(pin);
     });
@@ -202,17 +216,33 @@
   }
 
   function renderPanel() {
-    const list = here();
-    const open = list.filter((c) => c.status === "open").length;
+    const all = here();
     ui.panel.textContent = "";
-    ui.panel.appendChild(el("h2", "", `Comments (${open} open)`));
-    if (!list.length) {
-      ui.panel.appendChild(el("div", "empty", "No comments yet."));
+    const tabs = el("div", "tabs");
+    tabs.setAttribute("role", "tablist");
+    for (const [status, label] of [["open", "Open"], ["resolved", "Resolved"]]) {
+      const t = el("button", "tab", label);
+      t.setAttribute("role", "tab");
+      t.setAttribute("aria-selected", String(tab === status));
+      t.appendChild(el("span", "n", String(all.filter((c) => c.status === status).length)));
+      t.addEventListener("click", () => {
+        tab = status;
+        renderPanel();
+        ui.panel.scrollTop = 0;
+      });
+      tabs.appendChild(t);
+    }
+    ui.panel.appendChild(tabs);
+    const shown = all.filter((c) => c.status === tab);
+    if (!shown.length) {
+      ui.panel.appendChild(el("div", "empty", tab === "open" ? "No open comments." : "No resolved comments."));
       return;
     }
-    list.forEach((c, i) => {
+    all.forEach((c, i) => {
+      if (c.status !== tab) return;
       const target = locate(c);
       const item = el("div", "item" + (c.status === "resolved" ? " done" : "") + (target ? "" : " lost"));
+      item.dataset.number = String(c.number);
       const head = el("div", "head");
       head.append(el("span", "num", String(i + 1)),
         el("span", "", `On v${c.version}` + (c.status === "resolved" && c.fixed_in ? ` · fixed in v${c.fixed_in}` : c.status === "resolved" ? " · resolved" : "")));
@@ -284,6 +314,16 @@
   function showPanel(on) {
     ui.panel.hidden = !on;
     ui.list.setAttribute("aria-pressed", String(on));
+  }
+
+  function focusItem(number) {
+    const item = ui.panel.querySelector(`.item[data-number="${number}"]`);
+    if (!item) return;
+    const heading = ui.panel.querySelector(".tabs");
+    ui.panel.scrollTop = item.offsetTop - (heading ? heading.offsetHeight : 0);
+    item.classList.remove("active");
+    void item.offsetWidth;
+    item.classList.add("active");
   }
 
   function openComposer(target, selected) {
