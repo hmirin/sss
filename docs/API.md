@@ -19,7 +19,7 @@ Shared server credentials authorize administration and access to active projects
 | GET | `/api/projects/{id}/comments?status=open\|resolved\|all` | `project`, `current`, `comments_enabled`, `open`, filtered `comments` | Edit |
 | PATCH, DELETE | `/api/projects/{id}/comments/{n}` | Update `status`, `fixed_in`, `body`, with optional `reply` and `author`; or delete the thread | Edit |
 | POST | `/api/projects/{id}/comments/{n}/replies` | Reply with `body` and optional `author` (default `Publisher`); returns the thread | Edit |
-| PATCH, DELETE | `/api/projects/{id}/comments/{n}/replies/{r}` | Edit a reply's `body`, or delete it | Edit |
+| PATCH, DELETE | `/api/projects/{id}/comments/{n}/replies/{r}` | Edit a reply's `body` with optional `author`, or delete it | Edit |
 | GET | `/api/status` | Server version, authentication_required, default_expires_in_seconds, default_view_auth, quota_used_bytes, max_total_storage_bytes, default_on_expire | Shared |
 | GET | `/api/projects/{id}/versions/{n}/files/{path}` | Raw snapshot file bytes for diff | Edit |
 | POST | `/api/projects/{id}/versions` | Publish a snapshot; returns `expires_at` and `open_comments`; see below | Edit |
@@ -29,9 +29,9 @@ Shared server credentials authorize administration and access to active projects
 | DELETE | `/api/projects/{id}` | Delete project and all snapshots | Edit |
 | GET | `/s/{id}/_sss/comments.js` | Injected comment UI script | View |
 | GET, POST | `/s/{id}/_sss/comments` | List all comments; create a comment | View |
-| PATCH, DELETE | `/s/{id}/_sss/comments/{n}` | Update a thread, or delete one the caller wrote | View |
+| PATCH, DELETE | `/s/{id}/_sss/comments/{n}` | Update or delete a thread | View |
 | POST | `/s/{id}/_sss/comments/{n}/replies` | Reply to a thread | View |
-| PATCH, DELETE | `/s/{id}/_sss/comments/{n}/replies/{r}` | Edit or delete a reply the caller wrote | View |
+| PATCH, DELETE | `/s/{id}/_sss/comments/{n}/replies/{r}` | Edit or delete a reply | View |
 
 ## Version Headers and Update Status
 
@@ -77,23 +77,23 @@ When a project's `comments` setting is true, HTML responses receive a script tag
 
 Each comment is a thread: the first comment, then its replies and its resolve and re-open history.
 
-Viewer endpoints use the same viewing authentication and expiration gate as static files. The comments script and viewer APIs also require comments to be enabled. Viewer writes identify the browser with an `X-SSS-Comment-Key` header of 32–128 characters from `A-Z a-z 0-9 - _`. The server stores only its SHA-256 hash. A viewer may edit or delete only the comments and replies written with the same key. Any viewer may reply, resolve, or re-open. The publisher may do all of these to any entry. Viewer GET marks the caller's entries with `mine`; publisher responses omit it.
+Viewer endpoints use the same viewing authentication and expiration gate as static files. The comments script and viewer APIs also require comments to be enabled. There are no viewer accounts: `author` is a self-declared name, and anyone who can view may reply, edit, resolve, re-open, or delete any entry. Viewer writes that create or change an entry must name an `author`; publisher writes default to `Publisher`. Edits record the editor's name in `edited_by`.
 
 Viewer GET returns all threads in number order. POST creates an open thread and returns 201. Its JSON body has `version`, `path`, `selector`, `element_text`, `element_html`, `selected_text`, `viewport: {"width":390,"height":844}`, `author`, and `body`. `version` must exist; `path` must be a valid publish path. Character limits are selector 1–1000, element_text 0–500, element_html 0–2000, selected_text null or 1–1000, author 1–60 after collapsing whitespace, and trimmed body 1–4000. Viewport width and height must each be integers from 1 to 100000. Unknown fields and invalid values return 400.
 
 Every write returns the whole thread:
 
 ```json
-{"number":1,"version":2,"path":"index.html","selector":"main > h1:nth-of-type(1)","element_text":"Title","element_html":"<h1>Title</h1>","selected_text":null,"viewport":{"width":390,"height":844},"author":{"name":"Ada","publisher":false},"body":"Please adjust this title.","status":"resolved","fixed_in":3,"created_at":1764460800,"updated_at":1764464400,"edited_at":null,"mine":true,
- "replies":[{"id":1,"kind":"reply","author":{"name":"Publisher","publisher":true},"body":"Shortened in v3.","fixed_in":null,"created_at":1764462000,"edited_at":null,"mine":false},
-            {"id":2,"kind":"resolved","author":{"name":"Ada","publisher":false},"body":"","fixed_in":3,"created_at":1764464400,"edited_at":null,"mine":true}]}
+{"number":1,"version":2,"path":"index.html","selector":"main > h1:nth-of-type(1)","element_text":"Title","element_html":"<h1>Title</h1>","selected_text":null,"viewport":{"width":390,"height":844},"author":{"name":"Ada","publisher":false},"body":"Please adjust this title.","status":"resolved","fixed_in":3,"created_at":1764460800,"updated_at":1764464400,"edited_at":null,"edited_by":null,
+ "replies":[{"id":1,"kind":"reply","author":{"name":"Publisher","publisher":true},"body":"Shortened in v3.","fixed_in":null,"created_at":1764462000,"edited_at":null,"edited_by":null},
+            {"id":2,"kind":"resolved","author":{"name":"Ada","publisher":false},"body":"","fixed_in":3,"created_at":1764464400,"edited_at":null,"edited_by":null}]}
 ```
 
-Timestamps are Unix seconds. `updated_at` is the last activity in the thread. `edited_at` is set when a body is edited. Threads created before format 8 have an empty author name and no key, so only the publisher can edit or delete them. Thread numbers increase for the lifetime of the project and are not reused after deletion. Comments do not count against storage quotas. Each project can hold at most 1000 threads and 5000 replies, and each thread at most 200 replies; past these limits creation returns 507. Deleting a thread deletes its replies, and deleting a project deletes its comments.
+Timestamps are Unix seconds. `updated_at` is the last activity in the thread. `edited_at` and `edited_by` record the latest body edit. Threads created before format 8 have an empty author name. Thread numbers increase for the lifetime of the project and are not reused after deletion. Comments do not count against storage quotas. Each project can hold at most 1000 threads and 5000 replies, and each thread at most 200 replies; past these limits creation returns 507. Deleting a thread deletes its replies, and deleting a project deletes its comments.
 
 Publisher listing requires project editing access and works whether comments are enabled or not. The status filter defaults to `open`; accepted values are `open`, `resolved`, and `all`. The response's `open` field always counts every open thread, regardless of the filter.
 
-PATCH on a thread accepts at least one of `status` (`open` or `resolved`), `fixed_in` (an existing version number or null), and `body` (trimmed, 1–4000 characters, author only). `fixed_in` must be null unless the resulting status is resolved. Opening a thread clears `fixed_in`; resolving without a supplied version stores null. A status change appends a `resolved` or `reopened` entry by `author`, which viewers must send. The optional `reply` (0–4000 characters) becomes that entry's text, and is rejected without a status change. Reply POST takes `body` (1–4000) and `author`; replies of kind `reply` need a nonempty body on edit, status entries may be empty. Entry ids count up within a thread. DELETE returns `{"deleted":true,"number":1}`, or with `"reply":2` for a reply. An unknown number returns 404; another viewer's entry returns 403.
+PATCH on a thread accepts at least one of `status` (`open` or `resolved`), `fixed_in` (an existing version number or null), and `body` (trimmed, 1–4000 characters). `fixed_in` must be null unless the resulting status is resolved. Opening a thread clears `fixed_in`; resolving without a supplied version stores null. A status change appends a `resolved` or `reopened` entry by `author`, which viewers must send. The optional `reply` (0–4000 characters) becomes that entry's text, and is rejected without a status change. Reply POST takes `body` (1–4000) and `author`; replies of kind `reply` need a nonempty body on edit, status entries may be empty. Entry ids count up within a thread. DELETE returns `{"deleted":true,"number":1}`, or with `"reply":2` for a reply. An unknown number returns 404.
 
 Viewer POST, PATCH, and DELETE, including reply routes, reject a present `Sec-Fetch-Site` other than `same-origin`, or a present `Origin` whose host and port differ from `Host`, with 403. These requests require `application/json`.
 
