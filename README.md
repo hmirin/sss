@@ -328,7 +328,7 @@ A server writer can set the name, comments and events at creation. Admin-only fi
 > [!WARNING]
 > Without `SSS_BASIC_AUTH`, anyone who can reach the server can change project passwords. Use this mode only on trusted networks. In this mode, deleting projects and versions still checks the project's write rule.
 >
-> When upgrading, project writers gain page access, close/resume and feedback settings. Review projects with anonymous editing before upgrading. Anonymous editing alone does not unlock password-protected pages, but editors can already retrieve snapshot files.
+> When upgrading, project writers gain page access, close/resume and feedback settings. If you set `SSS_BASIC_AUTH` on the server, scripts that delete entire projects or old versions must now use Admin credentials. Review projects with anonymous editing before upgrading. Anonymous editing alone does not unlock password-protected pages, but editors can already retrieve snapshot files.
 
 New projects inherit the server rules by default. To make new projects viewable without credentials while keeping inherited editing protected, start the server with `sss serve --default-view-auth none` or set `SSS_DEFAULT_VIEW_AUTH=none`. This changes only the viewing rule of new projects that omit it. Explicit project rules and existing projects are unchanged. The configured network boundary still applies.
 
