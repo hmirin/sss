@@ -36,6 +36,8 @@ struct Store {
     root: PathBuf,
     public_url: String,
     admin: Option<StoredRule>,
+    server_write: Option<StoredRule>,
+    server_view: Option<StoredRule>,
     default_lifetime: Option<i64>,
     default_view_auth: DefaultViewAuth,
     default_on_expire: ExpiryAction,
@@ -152,21 +154,13 @@ fn open(root: &FsPath, url: &str, credential: Option<&str>) -> Result<Store> {
         tx.execute_batch("PRAGMA user_version=8;")?;
     }
     tx.commit()?;
-    let admin = credential
-        .map(|v| {
-            let (u, p) = crate::auth::split(v)?;
-            Rule::Basic {
-                username: u.into(),
-                password: p.into(),
-            }
-            .store()
-        })
-        .transpose()?;
     Ok(Store {
         db,
         root: root.into(),
         public_url: url.trim_end_matches('/').into(),
-        admin,
+        admin: server_rule(credential)?,
+        server_write: None,
+        server_view: None,
         default_lifetime: None,
         default_view_auth: DefaultViewAuth::default(),
         default_on_expire: ExpiryAction::default(),
@@ -270,12 +264,28 @@ fn project(s: &Store, p: &str) -> std::result::Result<Project, ApiError> {
         events: row.10,
     })
 }
-fn auth(
-    s: &Store,
-    h: &HeaderMap,
-    p: Option<&str>,
-    scope: &str,
-) -> std::result::Result<(), ApiError> {
+fn server_rule(credential: Option<&str>) -> Result<Option<StoredRule>> {
+    credential
+        .map(|v| {
+            let (u, p) = crate::auth::split(v)?;
+            Rule::Basic {
+                username: u.into(),
+                password: p.into(),
+            }
+            .store()
+        })
+        .transpose()
+}
+enum Permission<'a> {
+    Admin,
+    ServerWrite,
+    Write(&'a str),
+    Manage(&'a str),
+    Delete(&'a str),
+    View(&'a str),
+}
+
+fn auth(s: &Store, h: &HeaderMap, permission: Permission<'_>) -> std::result::Result<(), ApiError> {
     let credential = h
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -283,26 +293,40 @@ fn auth(
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
         .and_then(|(_, v)| STANDARD.decode(v).ok())
         .and_then(|v| String::from_utf8(v).ok());
-    if s.admin
-        .as_ref()
-        .is_some_and(|a| a.matches(credential.as_deref()))
-    {
+    let matches = |rule: &StoredRule| rule.matches(credential.as_deref());
+    if s.admin.as_ref().is_some_and(matches) {
         return Ok(());
     }
-    let rule = if scope == "admin" {
-        StoredRule::Inherit
-    } else {
-        let row = project(s, p.ok_or_else(missing)?)?;
-        if scope == "view" {
-            row.access.view
-        } else {
-            row.access.write
-        }
-    };
-    let allowed = match rule {
+    let server_writer = || s.server_write.as_ref().is_some_and(matches);
+    let permits = |rule: &StoredRule| match rule {
         StoredRule::None => true,
         StoredRule::Inherit => s.admin.is_none(),
-        ref r => r.matches(credential.as_deref()),
+        StoredRule::Basic { .. } => matches(rule),
+    };
+    let allowed = match permission {
+        Permission::Admin => s.admin.is_none(),
+        Permission::ServerWrite => s.admin.is_none() || server_writer(),
+        Permission::Write(p) => server_writer() || permits(&project(s, p)?.access.write),
+        // Without Admin, keep the existing write gate on permanent deletion.
+        Permission::Delete(p) => s.admin.is_none() && permits(&project(s, p)?.access.write),
+        Permission::Manage(_) if s.admin.is_none() => true,
+        Permission::Manage(p) => {
+            // Closed and retained projects cannot pass the active-project lookup.
+            let raw: String =
+                s.db.query_row("SELECT auth FROM projects WHERE id=?1", [p], |r| r.get(0))
+                    .optional()?
+                    .ok_or_else(missing)?;
+            server_writer() || permits(&serde_json::from_str::<StoredAccess>(&raw)?.write)
+        }
+        Permission::View(p) => {
+            let access = project(s, p)?.access;
+            // Anonymous editing must not remove an existing viewing password.
+            permits(&access.view)
+                || matches(&access.write)
+                || server_writer()
+                || (matches!(access.view, StoredRule::Inherit)
+                    && s.server_view.as_ref().is_some_and(matches))
+        }
     };
     if allowed {
         Ok(())
@@ -334,7 +358,20 @@ async fn new_project(
     Json(body): Json<NewProject>,
 ) -> ApiResult {
     let mut s = state.lock().unwrap();
-    auth(&s, &h, None, "admin")?;
+    auth(
+        &s,
+        &h,
+        if body.auth.view.is_some()
+            || body.auth.write.is_some()
+            || body.expires_in.is_some()
+            || body.max_storage.is_some()
+            || body.on_expire.is_some()
+        {
+            Permission::Admin
+        } else {
+            Permission::ServerWrite
+        },
+    )?;
     if s.quota_poisoned {
         return Err(ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -432,7 +469,7 @@ async fn list_projects(
     Query(query): Query<ProjectListQuery>,
 ) -> ApiResult {
     let s = state.lock().unwrap();
-    auth(&s, &h, None, "admin")?;
+    auth(&s, &h, Permission::ServerWrite)?;
     project_list(&s, query.closed == Some(true), crate::expiry::now())
 }
 
@@ -487,7 +524,7 @@ async fn close_project(
     h: HeaderMap,
 ) -> ApiResult {
     let s = state.lock().unwrap();
-    auth(&s, &h, None, "admin")?;
+    auth(&s, &h, Permission::Manage(&p))?;
     let row: Option<(Option<i64>, Option<i64>)> = s
         .db
         .query_row(
@@ -537,12 +574,20 @@ async fn resume_project(
     body: Bytes,
 ) -> ApiResult {
     let mut s = state.lock().unwrap();
-    auth(&s, &h, None, "admin")?;
     let request: ResumeProject = if body.iter().all(u8::is_ascii_whitespace) {
         ResumeProject::default()
     } else {
         serde_json::from_slice(&body).map_err(|_| bad("invalid resume request"))?
     };
+    auth(
+        &s,
+        &h,
+        if request.expires_in.is_some() {
+            Permission::Admin
+        } else {
+            Permission::Manage(&p)
+        },
+    )?;
     let requested_lifetime = request
         .expires_in
         .as_deref()
@@ -636,7 +681,7 @@ fn view_project(
     p: &str,
     require_comments: bool,
 ) -> Result<Project, ApiError> {
-    auth(s, h, Some(p), "view")?;
+    auth(s, h, Permission::View(p))?;
     let row = project(s, p)?;
     if require_comments && !row.comments {
         return Err(missing());
@@ -698,7 +743,7 @@ fn require_existing_version(s: &Store, p: &str, version: u64) -> Result<(), ApiE
 }
 async fn manifest(State(state): State<Shared>, Path(p): Path<String>, h: HeaderMap) -> ApiResult {
     let s = state.lock().unwrap();
-    auth(&s, &h, Some(&p), "write")?;
+    auth(&s, &h, Permission::Write(&p))?;
     let row = project(&s, &p)?;
     let mut value = summary(&s, &p, &row);
     value["files"] = json!(if row.current == 0 {
@@ -832,7 +877,7 @@ async fn update(
         return Err(bad("invalid mode"));
     }
     let mut s = state.lock().unwrap();
-    auth(&s, &h, Some(&p), &body.mode)?;
+    auth(&s, &h, Permission::Write(&p))?;
     if s.quota_poisoned {
         return Err(ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -998,7 +1043,7 @@ async fn delete_project(
     h: HeaderMap,
 ) -> ApiResult {
     let mut s = state.lock().unwrap();
-    auth(&s, &h, Some(&p), "write")?;
+    auth(&s, &h, Permission::Delete(&p))?;
     project(&s, &p)?;
     s.db.execute("DELETE FROM projects WHERE id=?1", [&p])?;
     let root = s.root.join("projects").join(&p);
@@ -1034,7 +1079,19 @@ async fn config(
     Json(body): Json<PatchProject>,
 ) -> ApiResult {
     let mut s = state.lock().unwrap();
-    auth(&s, &h, None, "admin")?;
+    auth(
+        &s,
+        &h,
+        if body.auth.is_some()
+            || body.expires_in.is_some()
+            || body.max_storage.is_some()
+            || body.on_expire.is_some()
+        {
+            Permission::Admin
+        } else {
+            Permission::Manage(&p)
+        },
+    )?;
     let row = project(&s, &p)?;
     if body.name.is_none()
         && body.auth.is_none()
@@ -1115,7 +1172,7 @@ fn access_summary(rule: &StoredRule, admin: bool) -> Value {
 }
 async fn info(State(state): State<Shared>, Path(p): Path<String>, h: HeaderMap) -> ApiResult {
     let s = state.lock().unwrap();
-    auth(&s, &h, Some(&p), "write")?;
+    auth(&s, &h, Permission::Write(&p))?;
     let row = project(&s, &p)?;
     let mut result = summary(&s, &p, &row);
     result["comments"] = json!(row.comments);
@@ -1155,7 +1212,7 @@ async fn status(
     h: HeaderMap,
 ) -> ApiResult {
     let s = state.lock().unwrap();
-    auth(&s, &h, None, "admin")?;
+    auth(&s, &h, Permission::Admin)?;
     Ok(Json(
         json!({"version":env!("CARGO_PKG_VERSION"),"authentication_required":s.admin.is_some(),"default_expires_in_seconds":s.default_lifetime,"default_view_auth":s.default_view_auth,"max_total_storage_bytes":s.max_total_storage,"quota_used_bytes":s.quota_used,"default_on_expire":s.default_on_expire,"update":{"server_version":env!("CARGO_PKG_VERSION"),"latest_version":if update.check_enabled {update.latest_version} else {None},"checked_at":if update.check_enabled {update.checked_at} else {None}}}),
     ))
@@ -1166,7 +1223,7 @@ async fn snapshot_file(
     h: HeaderMap,
 ) -> Result<Response, ApiError> {
     let s = state.lock().unwrap();
-    auth(&s, &h, Some(&p), "write")?;
+    auth(&s, &h, Permission::Write(&p))?;
     project(&s, &p)?;
     has_version(&s, &p, n)?;
     if !valid_path(&path) {
@@ -1221,7 +1278,7 @@ fn purge_expired_at(s: &mut Store, now: i64) -> Result<()> {
 }
 async fn versions(State(state): State<Shared>, Path(p): Path<String>, h: HeaderMap) -> ApiResult {
     let s = state.lock().unwrap();
-    auth(&s, &h, Some(&p), "write")?;
+    auth(&s, &h, Permission::Write(&p))?;
     let row = project(&s, &p)?;
     let mut q =
         s.db.prepare("SELECT number FROM versions WHERE project=?1 ORDER BY number")?;
@@ -1257,7 +1314,7 @@ async fn rollback(
     Json(body): Json<SelectVersion>,
 ) -> ApiResult {
     let mut s = state.lock().unwrap();
-    auth(&s, &h, Some(&p), "write")?;
+    auth(&s, &h, Permission::Write(&p))?;
     let row = project(&s, &p)?;
     if row.revision != body.base_revision {
         return Err(ApiError(
@@ -1281,7 +1338,7 @@ async fn delete_version(
     h: HeaderMap,
 ) -> ApiResult {
     let mut s = state.lock().unwrap();
-    auth(&s, &h, Some(&p), "write")?;
+    auth(&s, &h, Permission::Delete(&p))?;
     let row = project(&s, &p)?;
     has_version(&s, &p, n)?;
     if row.current == n {
@@ -1317,7 +1374,7 @@ async fn static_asset(
 }
 fn static_file(state: Shared, p: String, path: String, h: HeaderMap) -> Response {
     let s = state.lock().unwrap();
-    if let Err(e) = auth(&s, &h, Some(&p), "view") {
+    if let Err(e) = auth(&s, &h, Permission::View(&p)) {
         return e.into_response();
     }
     let row = match project(&s, &p) {
@@ -1411,6 +1468,8 @@ fn inject_comment_script(mut html: Vec<u8>, project: &str, version: u64, path: &
     html
 }
 pub struct ServeOptions<'a> {
+    pub server_write: Option<&'a str>,
+    pub server_view: Option<&'a str>,
     pub default_expires_in: &'a str,
     pub default_on_expire: ExpiryAction,
     pub default_view_auth: DefaultViewAuth,
@@ -1427,6 +1486,8 @@ pub async fn serve(
     options: ServeOptions<'_>,
 ) -> Result<()> {
     let ServeOptions {
+        server_write,
+        server_view,
         default_expires_in,
         default_on_expire,
         default_view_auth,
@@ -1434,6 +1495,11 @@ pub async fn serve(
         max_total_storage,
         update_check,
     } = options;
+    if credential.is_none() && (server_write.is_some() || server_view.is_some()) {
+        bail!("SSS_BASIC_AUTH_WRITE and SSS_BASIC_AUTH_VIEW require SSS_BASIC_AUTH")
+    }
+    let writer = server_rule(server_write)?;
+    let viewer = server_rule(server_view)?;
     if request_timeout.is_zero() {
         bail!("request timeout must be positive")
     }
@@ -1458,6 +1524,8 @@ pub async fn serve(
     fs2::FileExt::try_lock_exclusive(&lock)
         .context("another sss server is using this data directory")?;
     let mut store = open(root, url, credential)?;
+    store.server_write = writer;
+    store.server_view = viewer;
     store.default_lifetime = crate::expiry::duration(default_expires_in)?;
     store.default_on_expire = default_on_expire;
     store.default_view_auth = default_view_auth;

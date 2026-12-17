@@ -48,6 +48,20 @@ pub enum Command {
         data_dir: Option<PathBuf>,
         #[arg(long, env = "SSS_PUBLIC_URL")]
         public_url: Option<String>,
+        /// Basic credentials for creating, listing and editing all projects. Requires admin.
+        #[arg(
+            long = "basic_auth_write",
+            env = "SSS_BASIC_AUTH_WRITE",
+            hide_env_values = true
+        )]
+        server_write: Option<String>,
+        /// Basic credentials for viewing projects with inherited view access. Requires admin.
+        #[arg(
+            long = "basic_auth_view",
+            env = "SSS_BASIC_AUTH_VIEW",
+            hide_env_values = true
+        )]
+        server_view: Option<String>,
         /// Default idle lifetime for new projects (e.g. 7d, 12h, or none).
         #[arg(long, env = "SSS_DEFAULT_EXPIRES_IN", default_value = "none")]
         default_expires_in: String,
@@ -72,9 +86,9 @@ pub enum Command {
         #[arg(long, env = "SSS_UPDATE_CHECK", value_enum, default_value = "on")]
         update_check: OnOff,
     },
-    /// Create a project. Does not change the working directory or save credentials.
+    /// Create a project (Server Write). Policy overrides require Admin.
     New(ProjectArgs),
-    /// List projects (shared authentication).
+    /// List projects (Server Write).
     List {
         /// List only closed projects and expired projects retained by policy.
         #[arg(long)]
@@ -108,9 +122,9 @@ pub enum Command {
         #[arg(long, conflicts_with = "dry_run")]
         watch: bool,
     },
-    /// Delete selected files, or the entire project when no files are specified.
+    /// Delete selected files (Project Write), or the entire project with no files (Admin).
     Delete { files: Vec<String> },
-    /// Change project name, authentication, expiration, or storage limit (shared authentication).
+    /// Edit name, comments or events. Authentication, expiration and storage require Admin.
     Config(ProjectArgs),
     /// List, resolve, or reopen page comments.
     #[command(args_conflicts_with_subcommands = true)]
@@ -133,7 +147,7 @@ pub enum Command {
     Versions,
     /// Select a retained version as current.
     Rollback { version: u64 },
-    /// Delete a retained version other than the current version.
+    /// Delete a retained version other than the current version (Admin).
     DeleteVersion { version: u64 },
     /// Install the latest verified release and refresh registered embedded skills.
     Update {
@@ -247,6 +261,8 @@ async fn main() {
             port,
             data_dir,
             public_url,
+            server_write,
+            server_view,
             default_expires_in,
             default_view_auth,
             default_on_expire,
@@ -264,6 +280,8 @@ async fn main() {
                     &url,
                     cli.basic_auth.as_deref(),
                     server::ServeOptions {
+                        server_write: server_write.as_deref(),
+                        server_view: server_view.as_deref(),
                         default_expires_in,
                         default_on_expire: *default_on_expire,
                         default_view_auth: *default_view_auth,

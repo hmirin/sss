@@ -14,6 +14,8 @@ SSS_PUBLIC_URL=https://sss.example
 
 Optionally add `SSS_BASIC_AUTH=user:password`; restrict the environment file to its administrator. The unit sets `--data-dir /var/lib/sss` and runs as the `sss` user. Do not expose or commit credentials.
 
+With Admin configured, set distinct credentials in `SSS_BASIC_AUTH_WRITE` for publishing to all projects and `SSS_BASIC_AUTH_VIEW` for viewing projects that inherit their view rule. Both are optional. The server rejects either setting without `SSS_BASIC_AUTH`. Before upgrading, review anonymous editing and existing writer passwords against the [access table](../README.md#access-levels).
+
 ## Default Viewing Authentication
 
 Set `SSS_DEFAULT_VIEW_AUTH=none` (or `--default-view-auth none`) to make new projects viewable without credentials when their creation request omits `auth.view`. The product default is `inherit`. Explicit project rules override this default, and existing projects are unchanged. Editing defaults to `inherit`; configure `SSS_BASIC_AUTH` to protect administration and inherited editing. Viewing without credentials still respects the configured network boundary. Use separate credentials for project viewing and server administration, and keep administration credentials out of viewing browsers.

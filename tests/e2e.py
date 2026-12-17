@@ -201,7 +201,7 @@ def exercise(shared):
             cli('sync', '.', '--project', private, credential='writer:write:password')
             assert request(f'/s/{private}/')[0] == 401
             assert request(f'/s/{private}/versions/1/', credential='reader:view-password')[0] == 200
-            assert request(f'/s/{private}/versions/1/', credential='writer:write:password')[0] == 401
+            assert request(f'/s/{private}/versions/1/', credential='writer:write:password')[0] == 200
             if shared:
                 cli('new', credential='writer:write:password', ok=False)
                 cli('sync', '.', '--project', other, credential='writer:write:password', ok=False)

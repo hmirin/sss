@@ -25,6 +25,9 @@ def exercise_default_view(binary):
         env.update(HOME=str(root), SSS_UPSTREAM=origin)
         env.update(SSS_UPDATE_CHECK='off', SSS_NO_UPDATE_NOTICE='1')
         admin = 'admin:disposable-secret'
+        publisher = 'publisher:server-write'
+        viewer = 'viewer:server-view'
+        editor = 'editor:project-write'
         reader = 'reader:disposable-view-secret'
         server = None
 
@@ -53,7 +56,7 @@ def exercise_default_view(binary):
 
         def start(*args, default_env=None):
             nonlocal server
-            server_env = dict(env, SSS_BASIC_AUTH=admin)
+            server_env = dict(env, SSS_BASIC_AUTH=admin, SSS_BASIC_AUTH_WRITE=publisher, SSS_BASIC_AUTH_VIEW=viewer)
             if default_env is not None:
                 server_env['SSS_DEFAULT_VIEW_AUTH'] = default_env
             server = subprocess.Popen([binary, 'serve', '--port', str(port), '--data-dir',
@@ -87,8 +90,61 @@ def exercise_default_view(binary):
             return cli('doctor')['checks']['server_admin_access']['response']['default_view_auth']
 
         try:
+            for key in ('SSS_BASIC_AUTH_WRITE', 'SSS_BASIC_AUTH_VIEW'):
+                result = subprocess.run([binary, 'serve', '--data-dir', str(root / 'invalid')],
+                    env={**env, key: publisher}, capture_output=True, text=True, timeout=10)
+                assert result.returncode != 0 and 'require SSS_BASIC_AUTH' in result.stderr
+                assert publisher not in result.stderr
             start()
             assert status() == 'inherit'
+            created = cli('new', '--name', 'server', '--comments', 'on', auth=publisher)['id']
+            cli('list', auth=publisher)
+            cli('doctor', auth=publisher, ok=False)
+            cli('sync', str(public), '--project', created, auth=publisher)
+            assert request(f'/s/{created}/', viewer)[0] == 200
+            project = publish('--basic_auth_write', editor, '--basic_auth_view', reader)
+            path = f'/api/projects/{project}'
+            (public / 'second.txt').write_text('second version')
+            cli('sync', str(public), '--project', project, auth=editor)
+            cli('delete', 'second.txt', '--project', project, auth=publisher)
+            (public / 'second.txt').unlink()
+            assert request(f'/s/{project}/second.txt', reader)[0] == 404
+            assert request(f'/s/{project}/versions/2/second.txt', reader)[0] == 200
+            for actor in (viewer, reader, editor):
+                assert request('/api/projects', actor)[0] == 401
+                assert request('/api/projects', actor, 'POST', {})[0] == 401
+            assert request(f'/s/{project}/', viewer)[0] == 401
+            assert request(f'/api/projects/{created}', editor)[0] == 401
+            assert request(path + '/close', reader, 'POST')[0] == 401
+            assert request(path, reader, 'PATCH', {'comments': True})[0] == 401
+            assert request(f'/api/projects/{created}', viewer)[0] == 401
+            for actor in (editor, publisher):
+                assert request(f'/s/{project}/', actor)[0] == 200
+                assert request(f'/s/{project}/versions/1/', actor)[0] == 200
+                cli('config', '--project', project, '--name', 'allowed', '--events', 'on', auth=actor)
+                for policy in ({'expires_in':'none'}, {'on_expire':'delete'}, {'max_storage':'1GiB'},
+                               {'auth': {'write': {'mode':'none'}}}, {'auth': {'view': {'mode':'none'}}}):
+                    assert request(path, actor, 'PATCH', dict(policy, name='denied'))[0] == 401
+                    assert request('/api/projects', actor, 'POST', policy)[0] == 401
+                assert cli('info', '--project', project, auth=actor)['name'] == 'allowed'
+                assert request(path, actor, 'DELETE')[0] == 401
+                assert request(path + '/versions/1', actor, 'DELETE')[0] == 401
+                cli('close', '--project', project, auth=actor)
+                cli('list', '--closed', auth=publisher)
+                assert request(path + '/resume', reader, 'POST')[0] == 401
+                cli('resume', '--project', project, '--expires-in', 'none', auth=actor, ok=False)
+                assert request(f'/s/{project}/', actor)[0] == 404
+                assert cli('resume', '--project', project, auth=actor)['changed']
+            cli('delete-version', '1', '--project', project)
+            cli('delete', '--project', project)
+            retained = cli('new', '--on-expire', 'retain', '--expires-in', '1s',
+                           '--basic_auth_write', editor)['id']
+            time.sleep(1.1)
+            assert request(f'/api/projects/{retained}', admin)[0] == 404
+            assert request(f'/api/projects/{retained}/resume', reader, 'POST')[0] == 401
+            assert cli('resume', '--project', retained, auth=editor)['changed']
+            protected = publish('--basic_auth_write', 'none', '--basic_auth_view', reader)
+            assert request(f'/s/{protected}/')[0] == 401
             inherited = publish()
             explicit_none = publish('--basic_auth_view', 'none')
             assert request(f'/s/{inherited}/')[0] == 401
@@ -147,4 +203,4 @@ def exercise_default_view(binary):
                 assert result.returncode != 0 and 'invalid value' in result.stderr, result.stderr
         finally:
             stop()
-    print('PASS: default-view creation policy, explicit overrides, persisted rules, separate viewer/admin access')
+    print('PASS: four access levels, policy overrides, close/resume, deletion, persisted view defaults')

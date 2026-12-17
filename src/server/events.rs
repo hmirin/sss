@@ -287,7 +287,7 @@ pub(super) async fn publisher_events(
     Query(query): Query<EventListQuery>,
 ) -> Result<Response, ApiError> {
     let s = state.lock().unwrap();
-    auth(&s, &h, Some(&p), "write")?;
+    auth(&s, &h, Permission::Write(&p))?;
     let row = project(&s, &p)?;
     if !row.events {
         return Err(missing());

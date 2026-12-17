@@ -113,7 +113,7 @@ sss delete old.html assets/old.css --project a1b2c3
 
 File deletion publishes a new version; previous versions remain available. Whole-project deletion cannot be undone through sss.
 
-When authentication is enabled, listing uses the server's shared credentials and deletion requires project editing access. Supply credentials with `--basic_auth` or `SSS_BASIC_AUTH`.
+Listing requires Server Write. Deleting files requires Project Write. Deleting the entire project requires Admin. Supply credentials with `--basic_auth` or `SSS_BASIC_AUTH`.
 
 ## Uploading Files
 
@@ -273,7 +273,7 @@ sss config --project a1b2c3 --name hello --basic_auth_view none --expires-in 7d
 
 Durations are positive whole numbers with `s`, `m`, `h`, `d`, or `w`; `none` disables expiration. JSON configuration accepts `"expires_in": "7d"` or `"expires_in": "none"`; CLI flags override JSON values.
 
-The deadline is the lifetime after the latest successful publish, rollback, or resume. Setting `expires_in` restarts it; `none` removes expiration. Name or authentication changes, reads, and deleting an old version do not renew it. Omitting the setting on `new` uses the server default, which is `none` unless configured. Omitting it on `config` preserves the current lifetime and deadline. Changing the server default never changes existing projects. Updating project settings requires shared server authentication when configured.
+The deadline is the lifetime after the latest successful publish, rollback, or resume. Setting `expires_in` restarts it; `none` removes expiration. Name or authentication changes, reads, and deleting an old version do not renew it. Omitting the setting on `new` uses the server default, which is `none` unless configured. Omitting it on `config` preserves the current lifetime and deadline. Changing the server default never changes existing projects.
 
 Choose what cleanup does with expired content:
 
@@ -302,9 +302,35 @@ export SSS_BASIC_AUTH='user:example-password'
 sss serve
 ```
 
-This shared credential protects project creation, global listing, project settings changes, and, by default, all project viewing and editing. It can administer every active project. If `SSS_BASIC_AUTH` is unset, server-wide operations require no authentication and projects inherit that default.
+### Access levels
 
-Projects inherit this authentication by default. To make new projects viewable without credentials while keeping inherited editing protected, start the server with `sss serve --default-view-auth none` or set `SSS_DEFAULT_VIEW_AUTH=none`. This changes only the viewing rule of new projects that omit it. Explicit project rules and existing projects are unchanged. The configured network boundary still applies.
+Each level includes the operations below it. Server Write covers **every project**, including projects with their own passwords. Project Write covers one project. Use `--project ID` on project commands.
+
+| Minimum access | Operation | Command or URL |
+|---|---|---|
+| Admin | Inspect server settings | `sss doctor` |
+| Admin | Delete a whole project or a non-current version | `sss delete --project ID` (no files), `sss delete-version N` |
+| Admin | Set passwords, quota or expiration policy | `sss new` or `sss config` with `--basic_auth_view`, `--basic_auth_write`, `--max-storage`, `--expires-in` or `--on-expire` |
+| Admin | Resume with a different lifetime | `sss resume --expires-in DURATION` |
+| Server Write | Create with server defaults, list active or closed projects | `sss new`, `sss list`, `sss list --closed` |
+| Project Write | Inspect a project and compare files | `sss info`, `sss doctor --project ID`, `sss diff DIR` |
+| Project Write | Publish or delete files | `sss upload FILE...`, `sss sync DIR` (including `--watch` and `--dry-run`), `sss delete FILE...` |
+| Project Write | List versions or restore a snapshot | `sss versions`, `sss rollback N` |
+| Project Write | Take a project offline or restore it with the same lifetime | `sss close`, `sss resume` |
+| Project Write | Rename or toggle feedback | `sss config --name NAME`, `--comments on/off`, `--events on/off` |
+| Project Write | Manage comments as publisher and read events | `sss comments` (including `reply`, `resolve`, `reopen`, `delete`), `sss events` |
+| View | Read current and fixed pages, use enabled page comments and submit events | `/s/ID/`, `/s/ID/versions/N/` |
+
+Set `SSS_BASIC_AUTH` on the server for Admin. Optionally set `SSS_BASIC_AUTH_WRITE` for Server Write and `SSS_BASIC_AUTH_VIEW` for View on projects with inherited viewing. Both require Admin to be configured. Use distinct credentials. On the client, pass the chosen credential via `SSS_BASIC_AUTH` or `--basic_auth` at any level.
+
+A server writer can set the name, comments and events at creation. Admin-only fields require Admin even when mixed with other fields or supplied through `--config`. The server rejects the whole request if access is insufficient. Local commands such as `serve`, `update` and `--skill` use local OS permissions.
+
+> [!WARNING]
+> Without `SSS_BASIC_AUTH`, anyone who can reach the server can change project passwords. Use this mode only on trusted networks. In this mode, deleting projects and versions still checks the project's write rule.
+>
+> When upgrading, project writers gain page access, close/resume and feedback settings. Review projects with anonymous editing before upgrading. Anonymous editing alone does not unlock password-protected pages, but editors can already retrieve snapshot files.
+
+New projects inherit the server rules by default. To make new projects viewable without credentials while keeping inherited editing protected, start the server with `sss serve --default-view-auth none` or set `SSS_DEFAULT_VIEW_AUTH=none`. This changes only the viewing rule of new projects that omit it. Explicit project rules and existing projects are unchanged. The configured network boundary still applies.
 
 > [!CAUTION]
 > Use HTTPS when sending Basic authentication credentials over a network. Basic authentication does not encrypt credentials. See [Hosting](#hosting).
@@ -321,7 +347,7 @@ Each option accepts `inherit`, `none`, or `username:password`:
 
 | Value | Behavior |
 |---|---|
-| `inherit` | Use the server's shared authentication. This remains explicit even when the server viewing default is `none`. |
+| `inherit` | Use the server rules for this operation, even when the viewing default is `none`. |
 | `none` | Allow the operation without authentication. |
 | `username:password` | Set project-specific Basic authentication for the operation. |
 
@@ -368,13 +394,11 @@ Explicit `--basic_auth_view` and `--basic_auth_write` options override the corre
 
 | Mode | Behavior |
 |---|---|
-| `inherit` | Use the server's `SSS_BASIC_AUTH`, or no authentication if it is unset. |
+| `inherit` | Use server credentials for this operation, or allow anonymous access if Admin is unset. |
 | `none` | Explicitly disable authentication for this project operation, even if a server default is set. |
 | `basic` | Use the project's specified username and password. |
 
-Both viewing and editing support all three modes. Project-specific credentials authorize only the configured operation on that project; they do not grant server-wide administration. The server's shared credential retains access to every active project, including projects with overrides. Keep viewing passwords separate from shared administration credentials.
-
-Creating projects, listing all projects, and changing project settings use the server's shared authentication. If it is unset, those operations remain unauthenticated even when a project has its own password. Set `SSS_BASIC_AUTH` on the server if you need to protect those operations.
+A project's write password also opens its pages. A project view password replaces inherited viewer access and grants no editing rights. Keep Admin and Server Write passwords out of viewing browsers.
 
 Keep configuration files containing passwords out of repositories and published directories. Use `--config -` to read JSON from standard input instead of a file. Server-side passwords are stored as hashes.
 
