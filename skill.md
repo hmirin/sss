@@ -68,7 +68,7 @@ Read a batch with `sss events --project ID --after 0 --wait 30s`. The CLI polls 
 
 No authentication is needed by default. When required, authenticate any CLI request with `--basic_auth user:password` or `SSS_BASIC_AUTH`. The flag overrides the environment variable. There is no login step.
 
-The server's shared credential can create and manage projects. Project-specific credentials authorize only their configured project operations. If a request fails authentication, obtain the appropriate credential through the user's approved mechanism; do not disable authentication to make the request succeed.
+Admin can manage every project, set authentication, quotas and expiry policy, and permanently delete projects or versions. Server Write can create projects with default policies, list projects and edit all of them. Project Write can publish, delete files, roll back, close, resume, rename, manage feedback and view that project. View can read pages and use enabled page feedback. If a request fails authentication, obtain the appropriate credential through the user's approved mechanism; do not disable authentication to make the request succeed.
 
 These creation options configure the new project's access rules; they do not authenticate the creation request:
 
@@ -122,7 +122,7 @@ sss list --closed
 sss resume --project <id> --expires-in 30d
 ```
 
-These are shared administration operations when the server has a shared credential. Expired projects with `on_expire=delete` cannot be resumed.
+Listing requires Server Write. Project Write can close and resume. Only Admin can override the lifetime. Expired projects with `on_expire=delete` cannot be resumed.
 
 ## Update
 
@@ -142,7 +142,7 @@ If command JSON contains `info` with code `UPDATE_AVAILABLE` or `SERVER_UPDATE_A
 | `--public-url` | `SSS_PUBLIC_URL` |
 | `--update-check on\|off` | `SSS_UPDATE_CHECK` |
 
-Set `SSS_BASIC_AUTH` on the server for shared authentication. If it is unset, creation, global listing, and project settings changes are unauthenticated even if a project has its own password.
+Set `SSS_BASIC_AUTH` on the server for Admin. With Admin configured, optionally set `SSS_BASIC_AUTH_WRITE` for Server Write and `SSS_BASIC_AUTH_VIEW` for inherited View. If it is unset, creation, global listing, and project settings changes are unauthenticated even if a project has its own password.
 
 Use the deployment's external URL as `--public-url`. Preserve the data directory across restarts. Configure persistent hosting or external network access only when the task calls for it.
 
@@ -175,7 +175,7 @@ The server also reads `SSS_DEFAULT_EXPIRES_IN`; the default is `none`. Accept po
 
 The server reads `SSS_DEFAULT_ON_EXPIRE`; the product default is `delete`. `--default-on-expire` overrides it for future projects only and does not set a lifetime. JSON settings accept `on_expire`; explicit CLI flags override JSON. Omission or null on creation inherits the server default; omission or null on config preserves the project's policy. Changing only the policy preserves the exact deadline. Disabling and re-enabling expiration preserves the policy. New/config/info/list expose on_expire, and doctor without a project reports default_on_expire in its server administration check.
 
-Cleanup runs on startup and every 30 seconds and deletes only due projects with on_expire=delete. Retained expired content and all quota reserves remain charged after restart. Reuse the user's agreed retention policy; do not invent a finite lifetime for permanent artifacts. Check expires_at and on_expire with info/list before expiration. Changes to authentication, name, expiration, and cleanup policy use shared administration authentication.
+Cleanup runs on startup and every 30 seconds and deletes only due projects with on_expire=delete. Retained expired content and all quota reserves remain charged after restart. Reuse the user's agreed retention policy; do not invent a finite lifetime for permanent artifacts. Check expires_at and on_expire with info/list before expiration. Changes to authentication, expiration and cleanup policy require Admin.
 
 The server creates SQLite stores in format 7 and upgrades format 6 at startup with viewer events disabled on existing projects. Older servers reject the upgraded store. Back up a stopped server before upgrading if you may need to roll back.
 

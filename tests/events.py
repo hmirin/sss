@@ -32,7 +32,6 @@ def exercise_events(cli, request, work, shared):
     empty = {'events': [], 'next': 0}
     assert events() == empty
     assert submit(answer, auth=None) == 401
-    assert submit(answer, auth=editor) == 401
     assert '401' in events('--wait', '10s', auth=reader, ok=False)
     assert submit({**answer, 'value': 'absent'}) == 400
     assert submit({**answer, 'question': 'absent'}) == 400
@@ -44,7 +43,7 @@ def exercise_events(cli, request, work, shared):
     target2 = f'{root}versions/{v2}/_sss/events'
     assert target2.encode() in request(root, credential=reader)[1]
     assert submit(answer, at=target2) == 400
-    assert submit(answer) == submit(answer) == 204
+    assert submit(answer, auth=editor) == submit(answer) == 204
     assert submit({**answer, 'value': 'pine'}) == 409
 
     first = events('--after', '0', '--wait', '30s')

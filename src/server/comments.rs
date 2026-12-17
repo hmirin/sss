@@ -46,7 +46,7 @@ fn authorize(
     matched: &MatchedPath,
 ) -> Result<(Caller, Project), ApiError> {
     if matched.as_str().starts_with("/api/") {
-        auth(s, h, Some(p), "write")?;
+        auth(s, h, Permission::Write(p))?;
         Ok((Caller::Publisher, project(s, p)?))
     } else {
         Ok((Caller::Viewer, view_project(s, h, p, true)?))

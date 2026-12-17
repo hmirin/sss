@@ -39,7 +39,7 @@ sss new --config -
 
 JSON config accepts `events`, `name`, `expires_in`, `max_storage`, `comments`, and `auth.view` / `auth.write`. Each auth object has `mode: inherit`, `mode: none`, or `mode: basic` with `username` and `password`. Explicit flags override the corresponding JSON fields. New projects default to a 500 MiB charged-storage quota across all versions.
 
-Creation and listing use the server's shared authentication. An unset server credential leaves these operations open.
+Creation and listing require Server Write. Authentication, expiration and quota overrides on creation require Admin. See [Access levels](../README.md#access-levels).
 
 ## Publish
 
@@ -84,7 +84,7 @@ sss config --project ID --comments off
 sss config --project ID --config project-auth.json
 ```
 
-The JSON object contains `auth` just as on creation. Only supplied fields change. This command requires shared server credentials when configured; project editing credentials do not authorize it. Use `--name` to rename a project, `--expires-in` to set its idle lifetime or `none` to disable expiration, and `--max-storage` to change the charged-storage quota. Size values are positive whole numbers followed by `B`, `KiB`, `MiB`, or `GiB`. Lowering the limit below current usage keeps existing versions but blocks further publication until space is freed or the limit is raised.
+The JSON object contains `auth` just as on creation. Only supplied fields change. Project Write can change name, comments and events. Other settings require Admin. Use `--name` to rename a project, `--expires-in` to set its idle lifetime or `none` to disable expiration, and `--max-storage` to change the charged-storage quota. Size values are positive whole numbers followed by `B`, `KiB`, `MiB`, or `GiB`. Lowering the limit below current usage keeps existing versions but blocks further publication until space is freed or the limit is raised.
 
 ## Close and Resume
 
@@ -96,7 +96,7 @@ sss resume --project a1b2c3 --expires-in 30d
 sss resume --project a1b2c3 --expires-in none
 ```
 
-These commands use shared server authentication when configured. `close` hides the project from its URLs and project APIs without changing its expiration policy or content. `list --closed` shows closed projects and expired projects with `on_expire=retain`; expired delete-policy projects are omitted. `resume` restores a closed or retained expired project at the same URL and version. It resets an existing lifetime from the current time; `--expires-in` replaces that lifetime and `none` removes it. Resuming an open, unexpired project does nothing, even when the flag is supplied. An expired delete-policy project cannot be resumed and returns an error.
+Project Write can close and resume. Listing requires Server Write. Overriding the lifetime requires Admin. `close` hides the project from its URLs and project APIs without changing its expiration policy or content. `list --closed` shows closed projects and expired projects with `on_expire=retain`; expired delete-policy projects are omitted. `resume` restores a closed or retained expired project at the same URL and version. It resets an existing lifetime from the current time; `--expires-in` replaces that lifetime and `none` removes it. Resuming an open, unexpired project does nothing, even when the flag is supplied. An expired delete-policy project cannot be resumed and returns an error.
 
 ## Server
 
@@ -121,7 +121,7 @@ sss serve --max-total-storage 10GiB
 
 The request timeout includes receiving the body. When it expires, the server returns HTTP 408 and releases the request's concurrency slot. Set a higher value if legitimate uploads need more than three minutes.
 
-`SSS_BASIC_AUTH` configures shared server authentication. It covers administration and inherited project access. Explicit project `none` and `basic` override inheritance. Shared credentials retain access to all projects. Only hashes of project passwords are stored; server environment credentials are hashed in memory.
+`SSS_BASIC_AUTH` configures Admin. With Admin set, `sss serve --basic_auth_write` (`SSS_BASIC_AUTH_WRITE`) grants Server Write and `sss serve --basic_auth_view` (`SSS_BASIC_AUTH_VIEW`) grants inherited View. A project view password replaces inherited View. Admin and Server Write retain access across projects. Only hashes of project passwords are stored; server environment credentials are hashed in memory.
 
 ## Embedded Skill and Update
 
@@ -207,7 +207,7 @@ sss config --project a1b2c3 --name hello --basic_auth_view none --expires-in 7d
 
 Durations are positive whole numbers with `s`, `m`, `h`, `d`, or `w`; `none` disables expiration. JSON configuration accepts `"expires_in": "7d"` or `"expires_in": "none"`; CLI flags override JSON values.
 
-The deadline is the lifetime after the latest successful publish, rollback, or resume. Setting `expires_in` restarts it; `none` removes expiration. Name or authentication changes, reads, and deleting an old version do not renew it. Omitting the setting on `new` uses the server default, which is `none` unless configured. Omitting it on `config` preserves the current lifetime and deadline. Changing the server default never changes existing projects. Updating project settings requires shared server authentication when configured.
+The deadline is the lifetime after the latest successful publish, rollback, or resume. Setting `expires_in` restarts it; `none` removes expiration. Name or authentication changes, reads, and deleting an old version do not renew it. Omitting the setting on `new` uses the server default, which is `none` unless configured. Omitting it on `config` preserves the current lifetime and deadline. Changing the server default never changes existing projects. Setting a lifetime requires Admin.
 
 Choose what cleanup does with expired content:
 
