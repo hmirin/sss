@@ -74,6 +74,13 @@ On an update, refresh this file from the new binary. Preserve any user-authored 
 
 ## Updates
 
+Versions through 0.7.0 pin an older Rekor tree and can reject a valid update
+after the log switches trees. For a one-time upgrade, download v0.7.1 or later,
+[verify the archive](#verify-release-provenance-optional) before extracting it,
+then replace the binary and refresh registered skills as described above.
+Resume `sss update` after that. Version 0.7.1 accepts new Rekor v1 trees under
+the same trusted signing key and hostname.
+
 ```sh
 sss update --check
 sss update
