@@ -281,7 +281,8 @@ enum Permission<'a> {
     ServerWrite,
     Write(&'a str),
     Manage(&'a str),
-    Delete(&'a str),
+    DeleteProject(&'a str),
+    DeleteVersion(&'a str),
     View(&'a str),
 }
 
@@ -303,21 +304,21 @@ fn auth(s: &Store, h: &HeaderMap, permission: Permission<'_>) -> std::result::Re
         StoredRule::Inherit => s.admin.is_none(),
         StoredRule::Basic { .. } => matches(rule),
     };
+    // Lifecycle operations must check write credentials even when content is unavailable.
+    let project_write = |p: &str| -> std::result::Result<bool, ApiError> {
+        let raw: String =
+            s.db.query_row("SELECT auth FROM projects WHERE id=?1", [p], |r| r.get(0))
+                .optional()?
+                .ok_or_else(missing)?;
+        Ok(permits(&serde_json::from_str::<StoredAccess>(&raw)?.write))
+    };
     let allowed = match permission {
         Permission::Admin => s.admin.is_none(),
         Permission::ServerWrite => s.admin.is_none() || server_writer(),
         Permission::Write(p) => server_writer() || permits(&project(s, p)?.access.write),
-        // Without Admin, keep the existing write gate on permanent deletion.
-        Permission::Delete(p) => s.admin.is_none() && permits(&project(s, p)?.access.write),
-        Permission::Manage(_) if s.admin.is_none() => true,
-        Permission::Manage(p) => {
-            // Closed and retained projects cannot pass the active-project lookup.
-            let raw: String =
-                s.db.query_row("SELECT auth FROM projects WHERE id=?1", [p], |r| r.get(0))
-                    .optional()?
-                    .ok_or_else(missing)?;
-            server_writer() || permits(&serde_json::from_str::<StoredAccess>(&raw)?.write)
-        }
+        Permission::DeleteProject(p) => s.admin.is_none() && project_write(p)?,
+        Permission::DeleteVersion(p) => s.admin.is_none() && permits(&project(s, p)?.access.write),
+        Permission::Manage(p) => s.admin.is_none() || server_writer() || project_write(p)?,
         Permission::View(p) => {
             let access = project(s, p)?.access;
             // Anonymous editing must not remove an existing viewing password.
@@ -1043,9 +1044,15 @@ async fn delete_project(
     h: HeaderMap,
 ) -> ApiResult {
     let mut s = state.lock().unwrap();
-    auth(&s, &h, Permission::Delete(&p))?;
-    project(&s, &p)?;
-    s.db.execute("DELETE FROM projects WHERE id=?1", [&p])?;
+    auth(&s, &h, Permission::DeleteProject(&p))?;
+    let deleted = s.db.execute(
+        "DELETE FROM projects WHERE id=?1 AND (on_expire='retain' OR NOT EXISTS
+         (SELECT 1 FROM expiry WHERE project=?1 AND expires_at<=?2))",
+        params![p, crate::expiry::now()],
+    )?;
+    if deleted == 0 {
+        return Err(missing());
+    }
     let root = s.root.join("projects").join(&p);
     if root.exists() {
         fs::remove_dir_all(root)?;
@@ -1338,7 +1345,7 @@ async fn delete_version(
     h: HeaderMap,
 ) -> ApiResult {
     let mut s = state.lock().unwrap();
-    auth(&s, &h, Permission::Delete(&p))?;
+    auth(&s, &h, Permission::DeleteVersion(&p))?;
     let row = project(&s, &p)?;
     has_version(&s, &p, n)?;
     if row.current == n {

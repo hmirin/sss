@@ -102,7 +102,7 @@ def exercise_features(binary):
         def removed(project):
             return not (data/'projects'/project).exists() and stored(project) == ([], [], [], {})
 
-        def expired_denials(project, revision):
+        def expired_denials(project, revision, *, retained=True):
             routes = [(f'/s/{project}/{path}', 'GET', None) for path in
                       ['', 'image.png', 'versions/1/', 'versions/1/image.png',
                        'versions/2/', 'versions/2/image.png']]
@@ -119,6 +119,8 @@ def exercise_features(binary):
                        (f'/api/projects/{project}', 'DELETE', None)]
             for credential in [None, admin, 'reader:view-secret', 'writer:write-secret']:
                 for path, method, body in routes:
+                    if retained and credential == admin and (path, method) == (f'/api/projects/{project}', 'DELETE'):
+                        continue
                     status, _ = get(path, credential, body, method)
                     assert status == 404 or (credential != admin and status == 401), (path, method, status)
             assert project not in [p['id'] for p in cli('list')['projects']]
@@ -373,7 +375,7 @@ def exercise_features(binary):
             for project_id, _ in published.values():
                 assert get(f'/s/{project_id}/')[0] == 404
             for action, (project_id, revision) in published.items():
-                expired_denials(project_id, revision)
+                expired_denials(project_id, revision, retained=action != 'delete')
                 assert stored(project_id) == expected[action]
                 assert (data/'projects'/project_id).exists()
             deleted_id, _ = published['delete']
@@ -400,6 +402,9 @@ def exercise_features(binary):
             start(None, extra_env={'SSS_MAX_TOTAL_STORAGE': f'{quota_after}B'})
             assert cli('doctor')['checks']['server_admin_access']['response']['quota_used_bytes'] == quota_after
             assert '507' in cli('new', ok=False)
+            assert cli('delete', '--project', retained_id)['deleted'] == retained_id
+            assert removed(retained_id)
+            assert cli('doctor')['checks']['server_admin_access']['response']['quota_used_bytes'] < quota_after
             stop()
 
             before = stored()

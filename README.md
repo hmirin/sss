@@ -285,9 +285,11 @@ sss serve --default-on-expire retain
 # Or set SSS_DEFAULT_ON_EXPIRE=retain in the server environment.
 ```
 
-`delete` removes the entire expired project and all its versions. `retain` keeps its files, versions, metadata, and exact deadline in server storage. Both policies make all project APIs and static URLs unavailable at the deadline, including images and fixed versions. Closed projects are unavailable in the same way. Default `list` omits closed and expired projects; `list --closed` shows closed and retained expired projects. Resume can restore a closed or retained expired project, but not an expired delete-policy project.
+`delete` removes the entire expired project and all its versions. `retain` keeps its files, versions, metadata, and exact deadline in server storage. Both policies make content and static URLs unavailable at the deadline, including images and fixed versions. Closed projects are unavailable in the same way. Default `list` omits closed and expired projects; `list --closed` shows closed and retained expired projects. Resume can restore a closed or retained expired project, but not an expired delete-policy project.
 
 JSON configuration accepts `"on_expire": "delete"` or `"on_expire": "retain"`. CLI flags override JSON values. New projects inherit the server default when the field is omitted or `null`. The product default is `delete`. Config omission or `null` preserves the project's policy. Changing only `on_expire` does not renew the deadline. The policy persists when expiration is disabled and applies if a lifetime is set again. Setting the server default changes only future projects and does not introduce a lifetime.
+
+Admin can permanently delete a closed or retained expired project without resuming it using `sss delete --project ID`. Without a configured Admin, the project write rule still applies. Expired projects with `on_expire=delete` return 404 and are removed by cleanup.
 
 Cleanup runs on startup and every 30 seconds and removes only expired projects with `on_expire=delete`; failed filesystem cleanup is retried. Retained expired projects continue to consume disk. Use `info` or `list` to inspect `on_expire` and deadlines before they expire. `doctor` without a project reports `default_on_expire` and `default_expires_in_seconds` in its server administration check.
 
