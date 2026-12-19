@@ -277,14 +277,29 @@ def exercise(shared):
             assert unbounded['version_url'] == original['version_url']
             assert unbounded['expires_in_seconds'] is None and unbounded['expires_at'] is None
 
+            protected = cli('new', '--basic_auth_write', 'owner:secret')['id']
+            owner = shared or 'owner:secret'
+            cli('upload', 'index.html', '--project', protected, credential=owner)
+            cli('close', '--project', protected, credential=owner)
+            endpoint = f'/api/projects/{protected}'
+            assert request(endpoint, 'DELETE')[0] == 401
+            assert request(endpoint + '/versions/1', 'DELETE', credential=owner)[0] == 404
+            assert cli('delete', '--project', protected, credential=owner)['deleted'] == protected
+            assert not (data/'projects'/protected).exists()
+            assert request(endpoint, 'DELETE', credential=owner)[0] == 404
+            assert request(endpoint + '/resume', 'POST', credential=owner)[0] == 404
+
             retained_project = cli('new', '--expires-in', '5s', '--on-expire', 'retain')
             retained = retained_project['id']
+            to_delete = cli('new', '--expires-in', '1s', '--on-expire', 'retain')['id']
             old_deadline = retained_project['expires_at']
             time.sleep(max(0, old_deadline + .2 - time.time()))
             expired = next(project for project in cli('list', '--closed')['projects']
                            if project['id'] == retained)
             assert expired['state'] == 'expired' and expired['closed_at'] is None
             assert retained not in [project['id'] for project in cli('list')['projects']]
+            assert cli('delete', '--project', to_delete)['deleted'] == to_delete
+            assert to_delete not in [p['id'] for p in cli('list', '--closed')['projects']]
             brought_back = cli('resume', '--project', retained)
             assert brought_back['changed'] is True and brought_back['state'] == 'open'
             assert brought_back['expires_at'] > old_deadline

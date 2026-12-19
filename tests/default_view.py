@@ -131,6 +131,7 @@ def exercise_default_view(binary):
                 assert request(path + '/versions/1', actor, 'DELETE')[0] == 401
                 cli('close', '--project', project, auth=actor)
                 cli('list', '--closed', auth=publisher)
+                assert request(path, actor, 'DELETE')[0] == 401
                 assert request(path + '/resume', reader, 'POST')[0] == 401
                 cli('resume', '--project', project, '--expires-in', 'none', auth=actor, ok=False)
                 assert request(f'/s/{project}/', actor)[0] == 404
