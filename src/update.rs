@@ -1,8 +1,5 @@
 use anyhow::{bail, Context, Result};
-use attestation_verify::{
-    Bundle, CheckpointOriginPolicy, GithubPolicy, RefPolicy, RepositoryIdentity, SignerPolicy,
-    SourcePolicy, TrustStore, Verifier, WorkflowPath, WorkflowRevisionPolicy,
-};
+use attestation_verify::{Bundle, GithubPolicy, RepositoryIdentity, Verifier};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -260,40 +257,11 @@ fn target() -> Result<String> {
     }
 }
 fn verify_manifest(tag: &str, manifest: &[u8], bundle: &[u8]) -> Result<()> {
-    let repository = RepositoryIdentity::parse(REPO)?;
-    let tag_ref = format!("refs/tags/{tag}");
-    let policy = GithubPolicy::builder()
-        .source(SourcePolicy {
-            repository: repository
-                .clone()
-                .with_owner_id(1284876)
-                .with_repository_id(1373982914),
-            git_ref: RefPolicy::Exact(tag_ref.clone()),
-            commit: None,
-        })
-        .signer(SignerPolicy {
-            repository,
-            path: WorkflowPath::new(WORKFLOW)?,
-            revision: WorkflowRevisionPolicy::Ref(tag_ref),
-        })
-        .build()?;
-    let trust = TrustStore::embedded_public_good()?;
-    let log = trust
-        .tlogs
-        .iter()
-        .find(|l| {
-            l.base_url == "https://rekor.sigstore.dev"
-                && l.public_key.key_details == "PKIX_ECDSA_P256_SHA_256"
-        })
-        .context("missing public-good log")?;
-    let checkpoint = CheckpointOriginPolicy::builder()
-        .allow_origin(log, "rekor.sigstore.dev - 1193050959916656506")?
-        .build()?;
-    let verifier = Verifier::builder()
-        .trust_store(trust)
-        .github_policy(policy)
-        .checkpoint_origin_policy(checkpoint)
-        .build()?;
+    let repository = RepositoryIdentity::parse(REPO)?
+        .with_owner_id(1284876)
+        .with_repository_id(1373982914);
+    let policy = GithubPolicy::tag_release(repository, WORKFLOW, tag)?;
+    let verifier = Verifier::github_public_good(policy)?;
     verifier
         .verify_bytes(manifest, &Bundle::from_json(bundle)?)
         .context("release checksum attestation did not verify")?;
@@ -377,6 +345,18 @@ mod tests {
         assert_eq!(error.raw_os_error(), Some(13));
         assert_eq!(attempts, 1);
     }
+    // Public release assets from https://github.com/hmirin/sss/releases/tag/v0.7.0
+    #[test]
+    fn verifies_manifest_after_rekor_rollover() -> Result<()> {
+        let manifest = include_bytes!("../tests/fixtures/rekor/sss-v0.7.0-checksums.txt");
+        let bundle =
+            include_bytes!("../tests/fixtures/rekor/sss-v0.7.0-checksums.txt.sigstore.json");
+        verify_manifest("v0.7.0", manifest, bundle)?;
+        assert!(verify_manifest("v0.7.1", manifest, bundle).is_err());
+        assert!(verify_manifest("v0.7.0", b"tampered", bundle).is_err());
+        Ok(())
+    }
+
     #[test]
     fn rejects_untrusted_manifest() {
         assert!(verify_manifest("v0.2.0", b"fake", b"{}").is_err())

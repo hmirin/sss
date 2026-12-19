@@ -459,6 +459,8 @@ Projects share a browser origin. Use sss for trusted publishers, not for isolati
 sss update
 ```
 
+Upgrading from 0.7.0 or earlier? Follow the [one-time upgrade instructions](installation.md#updates) if the old updater rejects a release after a Rekor tree change.
+
 Install the latest release and refresh registered, unmodified sss skills. Use `sss update --check` to check without installing. Restart a running server after updating its binary.
 
 The server checks for the latest stable release at startup and every six hours, then advertises its version on `/api/*` and `/health`. After successful server commands, the CLI reports available CLI or server updates in JSON `info` and on stderr. Notices never update binaries automatically; agents must show the versions and ask the user before running an update. Set `SSS_NO_UPDATE_NOTICE=1` to suppress CLI notices, or use `sss serve --update-check off` / `SSS_UPDATE_CHECK=off` to disable server checks.

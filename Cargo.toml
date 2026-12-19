@@ -1,6 +1,6 @@
 [package]
 name = "simple-static-server"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 description = "Simple Static Server: atomic static publishing in one binary"
 license = "MIT"
@@ -36,4 +36,4 @@ tempfile = "3"
 semver = "1"
 flate2 = "1"
 tar = "0.4"
-attestation-verify = "0.1.0"
+attestation-verify = "0.1.2"
