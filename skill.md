@@ -80,7 +80,7 @@ Both options accept:
 
 | Value | Access rule |
 |---|---|
-| `inherit` | Use the server's `SSS_BASIC_AUTH`. |
+| `inherit` | Use the server's access rules for this operation. |
 | `none` | No authentication for this operation. |
 | `username:password` | Project-specific Basic authentication. |
 
@@ -142,7 +142,7 @@ If command JSON contains `info` with code `UPDATE_AVAILABLE` or `SERVER_UPDATE_A
 | `--public-url` | `SSS_PUBLIC_URL` |
 | `--update-check on\|off` | `SSS_UPDATE_CHECK` |
 
-Set `SSS_BASIC_AUTH` on the server for Admin. With Admin configured, optionally set `SSS_BASIC_AUTH_WRITE` for Server Write and `SSS_BASIC_AUTH_VIEW` for inherited View. If it is unset, creation, global listing, and project settings changes are unauthenticated even if a project has its own password.
+Set `SSS_BASIC_AUTH` on the server for Admin. With Admin configured, optionally set `SSS_BASIC_AUTH_WRITE` for Server Write and `SSS_BASIC_AUTH_VIEW` for inherited View. If `SSS_BASIC_AUTH` is unset, creation, global listing, and project settings changes are unauthenticated even if a project has its own password.
 
 Use the deployment's external URL as `--public-url`. Preserve the data directory across restarts. Configure persistent hosting or external network access only when the task calls for it.
 
@@ -177,6 +177,6 @@ The server reads `SSS_DEFAULT_ON_EXPIRE`; the product default is `delete`. `--de
 
 Cleanup runs on startup and every 30 seconds and deletes only due projects with on_expire=delete. Retained expired content and all quota reserves remain charged after restart. Reuse the user's agreed retention policy; do not invent a finite lifetime for permanent artifacts. Check expires_at and on_expire with info/list before expiration. Changes to authentication, expiration and cleanup policy require Admin.
 
-The server creates SQLite stores in format 7 and upgrades format 6 at startup with viewer events disabled on existing projects. Older servers reject the upgraded store. Back up a stopped server before upgrading if you may need to roll back.
+The server creates SQLite stores in format 8 and upgrades formats 6 and 7 at startup. The upgrade disables viewer events on existing projects and turns existing comments into threads without an author name. Older servers reject the upgraded store. Back up a stopped server before upgrading if you may need to roll back.
 
-Retained storage quotas default to 500 MiB per project and 10 GiB for the server. Operators can change the global limit with `sss serve --max-total-storage SIZE` or `SSS_MAX_TOTAL_STORAGE`, and project administrators can set `sss new --max-storage SIZE` or `sss config --project ID --max-storage SIZE`. Sizes use B, KiB, MiB, or GiB. Quota usage includes reserves for versions, directories, and files, so even empty versions consume quota. A publish that exceeds either limit fails without deleting old versions; use `sss delete-version` or ask the administrator to adjust the limit. Project limit changes require shared administration authentication.
+Retained storage quotas default to 500 MiB per project and 10 GiB for the server. Operators can change the global limit with `sss serve --max-total-storage SIZE` or `SSS_MAX_TOTAL_STORAGE`, and Admin can set `sss new --max-storage SIZE` or `sss config --project ID --max-storage SIZE`. Sizes use B, KiB, MiB, or GiB. Quota usage includes reserves for versions, directories, and files, so even empty versions consume quota. A publish that exceeds either limit fails without deleting old versions; ask the administrator to delete an old version with `sss delete-version` or adjust the limit.
