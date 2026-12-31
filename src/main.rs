@@ -48,7 +48,7 @@ pub enum Command {
         data_dir: Option<PathBuf>,
         #[arg(long, env = "SSS_PUBLIC_URL")]
         public_url: Option<String>,
-        /// JSON array of username:password strings for Server Write. Requires admin.
+        /// Server Write requires Admin and a JSON array of username:password strings. For new/config, pass one project rule instead.
         #[arg(
             long = "basic_auth_write",
             env = "SSS_BASIC_AUTH_WRITE",

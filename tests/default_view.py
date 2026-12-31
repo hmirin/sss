@@ -104,7 +104,7 @@ def exercise_default_view(binary):
                 assert result.returncode != 0 and 'SSS_BASIC_AUTH_WRITE' in result.stderr
                 assert all(secret not in result.stderr for secret in (publisher, admin, viewer))
             start(writers=(publisher, second))
-            shared = cli('new', auth=second)['id']
+            shared = cli('new', '--comments', 'on', auth=second)['id']
             cli('sync', str(public), '--project', shared, auth=publisher)
             cli('list', auth='second:server-write', ok=False)
             cli('delete', '--project', shared, auth=second, ok=False)
@@ -112,7 +112,21 @@ def exercise_default_view(binary):
             start()
             cli('list', auth=second, ok=False)
             cli('info', '--project', shared, auth=publisher)
+            comments = f'/api/projects/{shared}/comments'
+            page = f'/s/{shared}/'
+            assert request(comments, publisher)[0] == 200
+            assert request(page, publisher)[0] == 200
+            stop()
+            start('--basic_auth_write', '[]')
+            for former in (publisher, second):
+                assert request('/api/projects', former)[0] == 401
+                assert request(page, former)[0] == 401
+                assert request(comments, former)[0] == 401
+                assert request(comments + '/1/replies', former, 'POST', {'body': 'reply'})[0] == 401
+            assert request(page, viewer)[0] == 200
             cli('delete', '--project', shared)
+            stop()
+            start()
             assert status() == 'inherit'
             created = cli('new', '--name', 'server', '--comments', 'on', auth=publisher)['id']
             cli('list', auth=publisher)

@@ -121,6 +121,10 @@ sss serve --max-total-storage 10GiB
 
 The request timeout includes receiving the body. When it expires, the server returns HTTP 408 and releases the request's concurrency slot. Set a higher value if legitimate uploads need more than three minutes.
 
+Before restarting an upgraded server, convert any single `SSS_BASIC_AUTH_WRITE` value to a JSON array of strings, for example `["one:example-a","two:example-b"]`. The server rejects the old single-string format. Remove entries and restart to revoke individual grants. Use `[]` to revoke all server writers. Keep Admin configured. See [deployment](DEPLOYMENT.md) for environment file quoting.
+
+Only `serve --basic_auth_write` takes the array. The `new` and `config` commands still take one project rule (`inherit`, `none` or `username:password`). Each client authenticates with one credential.
+
 `SSS_BASIC_AUTH` configures Admin. With Admin set, `sss serve --basic_auth_write` (`SSS_BASIC_AUTH_WRITE`) grants Server Write and `sss serve --basic_auth_view` (`SSS_BASIC_AUTH_VIEW`) grants inherited View. A project view password replaces inherited View. Admin and Server Write retain access across projects. Only hashes of project passwords are stored; server environment credentials are hashed in memory.
 
 ## Embedded Skill and Update

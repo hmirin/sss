@@ -336,7 +336,7 @@ Use a unique username per writer, distinct from Admin and View. Add or remove en
 A server writer can set the name, comments and events at creation. Admin-only fields require Admin even when mixed with other fields or supplied through `--config`. The server rejects the whole request if access is insufficient. Local commands such as `serve`, `update` and `--skill` use local OS permissions.
 
 > [!WARNING]
-> Without `SSS_BASIC_AUTH`, anyone who can reach the server can change project passwords. Use this mode only on trusted networks. In this mode, deleting projects and versions still checks the project's write rule.
+> Without `SSS_BASIC_AUTH`, anyone who can reach the server can change project passwords, close projects and resume them, even when project editing requires a password. Use this mode only on trusted networks. In this mode, deleting projects and versions still checks the project's write rule.
 >
 > When upgrading, project writers gain page access, close/resume and feedback settings. If you set `SSS_BASIC_AUTH` on the server, scripts that delete entire projects or old versions must now use Admin credentials. Review projects with anonymous editing before upgrading. Anonymous editing alone does not unlock password-protected pages, but editors can already retrieve snapshot files.
 
