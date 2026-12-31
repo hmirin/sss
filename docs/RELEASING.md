@@ -1,5 +1,11 @@
 # Releasing sss
 
+## Versioning
+
+sss follows [Semantic Versioning](https://semver.org/). During initial development (0.y.z), bump the minor version for breaking changes and new features, and the patch version for compatible fixes. Document breaking changes and migration steps in the release notes. Starting with 1.0.0, incompatible public API changes require a major version bump. The public interface includes CLI options, server configuration, HTTP and JSON contracts, and supported data formats.
+
+## Publishing
+
 `Cargo.toml` contains the package version. Create a `v<version>` tag on `main` after CI passes. The tag starts `.github/workflows/release.yml`, which builds and attests the six GitHub Release archives, publishes the GitHub Release, then publishes `simple-static-server` to crates.io.
 
 The crates.io job uses Trusted Publishing. Configure the trusted publisher on the `simple-static-server` crate with these values:
