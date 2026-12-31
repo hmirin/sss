@@ -133,6 +133,9 @@ pub enum Command {
         action: Option<CommentAction>,
         #[arg(long, value_enum)]
         status: Option<CommentFilter>,
+        /// Return threads whose latest message is from a viewer, polling for up to this duration (e.g. 30s or 30m).
+        #[arg(long, value_parser = parse_wait_duration, conflicts_with = "status")]
+        wait: Option<std::time::Duration>,
     },
     /// List project viewer events after a cursor.
     Events {
@@ -345,7 +348,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_event_wait_duration() {
+    fn parses_wait_duration() {
         assert_eq!(parse_wait_duration("30s").unwrap().as_secs(), 30);
         assert_eq!(parse_wait_duration("2m").unwrap().as_secs(), 120);
         for value in [

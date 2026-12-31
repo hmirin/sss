@@ -56,6 +56,8 @@ Each comment is a thread with `replies`. Read the whole thread: later replies of
 sss comments resolve <number> --project <id> --fixed-in <published-version> --message "<what changed>"
 ```
 
+To handle feedback as it arrives, run `sss comments --project <id> --wait 30m`. It returns when an open thread's latest message is from a viewer, or with an empty `comments` list when the time is up. Resolve or reply to every returned thread before waiting again; otherwise the next call returns the same threads at once.
+
 To ask the viewer a question or explain why nothing changed, reply instead of resolving: `sss comments reply <number> --project <id> --body "<text>"`. Use `sss comments reopen <number> --project <id>` if more work is needed. Disabling comments hides the viewer UI but keeps comments available to the publisher CLI and API.
 
 ## Viewer Events

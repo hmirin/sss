@@ -1,5 +1,6 @@
 """Integration coverage for optional page comments."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -241,6 +243,23 @@ def exercise_comments(binary):
             replied = cli('comments', 'reply', '2', '--project', project, '--body', 'Looking into it', '--author', 'Agent')
             assert replied['replies'][-1]['author'] == {'name': 'Agent', 'publisher': True}
             reply_id = replied['replies'][-1]['id']
+
+            idle = cli('comments', '--project', project, '--wait', '1s')
+            assert idle['comments'] == [] and idle['open'] == 1
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                waiting = executor.submit(cli, 'comments', '--project', project, '--wait', '10s')
+                time.sleep(.3)
+                assert not waiting.done()
+                assert request(f'/s/{project}/_sss/comments/2/replies', 'POST',
+                               {'author': 'Alice', 'body': 'Shorter, please'}, headers=alice)[0] == 201
+                answered = waiting.result(timeout=7)
+            assert [comment['number'] for comment in answered['comments']] == [2]
+            assert answered['comments'][0]['replies'][-1]['body'] == 'Shorter, please'
+            assert cli('comments', '--project', project, '--wait', '10s') == answered
+            assert 'cannot be used with' in cli('comments', '--project', project, '--wait', '1s',
+                                                '--status', 'all', ok=False)
+            assert 'a value is required' in cli('comments', '--project', project, '--wait', ok=False)
+            assert '401' in cli('comments', '--project', project, '--wait', '10s', auth=None, ok=False)
             edited = request(f'/api/projects/{project}/comments/2', 'PATCH', {'body': 'Publisher may edit'}, auth=admin)
             assert edited[0] == 200 and edited[1]['body'] == 'Publisher may edit' and edited[1]['edited_by'] == 'Publisher'
             assert cli('comments', 'delete', '2', '--project', project, '--reply', str(reply_id))['reply'] == reply_id
