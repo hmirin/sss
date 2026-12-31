@@ -26,6 +26,7 @@ def exercise_default_view(binary):
         env.update(SSS_UPDATE_CHECK='off', SSS_NO_UPDATE_NOTICE='1')
         admin = 'admin:disposable-secret'
         publisher = 'publisher:server-write'
+        second = 'second:pass,with:punctuation'
         viewer = 'viewer:server-view'
         editor = 'editor:project-write'
         reader = 'reader:disposable-view-secret'
@@ -54,9 +55,9 @@ def exercise_default_view(binary):
             assert (result.returncode == 0) == ok, (args, result.stdout, result.stderr)
             return json.loads(result.stdout) if result.stdout else result.stderr
 
-        def start(*args, default_env=None):
+        def start(*args, default_env=None, writers=(publisher,)):
             nonlocal server
-            server_env = dict(env, SSS_BASIC_AUTH=admin, SSS_BASIC_AUTH_WRITE=publisher, SSS_BASIC_AUTH_VIEW=viewer)
+            server_env = dict(env, SSS_BASIC_AUTH=admin, SSS_BASIC_AUTH_WRITE=json.dumps(writers), SSS_BASIC_AUTH_VIEW=viewer)
             if default_env is not None:
                 server_env['SSS_DEFAULT_VIEW_AUTH'] = default_env
             server = subprocess.Popen([binary, 'serve', '--port', str(port), '--data-dir',
@@ -95,7 +96,23 @@ def exercise_default_view(binary):
                     env={**env, key: publisher}, capture_output=True, text=True, timeout=10)
                 assert result.returncode != 0 and 'require SSS_BASIC_AUTH' in result.stderr
                 assert publisher not in result.stderr
+            for invalid in (publisher, '{}', '["bad"]', json.dumps([publisher, 'publisher:other']),
+                            json.dumps([publisher, '']), json.dumps([admin]), json.dumps([viewer])):
+                result = subprocess.run([binary, 'serve', '--data-dir', str(root / 'invalid')],
+                    env=dict(env, SSS_BASIC_AUTH=admin, SSS_BASIC_AUTH_VIEW=viewer,
+                             SSS_BASIC_AUTH_WRITE=invalid), capture_output=True, text=True, timeout=10)
+                assert result.returncode != 0 and 'SSS_BASIC_AUTH_WRITE' in result.stderr
+                assert all(secret not in result.stderr for secret in (publisher, admin, viewer))
+            start(writers=(publisher, second))
+            shared = cli('new', auth=second)['id']
+            cli('sync', str(public), '--project', shared, auth=publisher)
+            cli('list', auth='second:server-write', ok=False)
+            cli('delete', '--project', shared, auth=second, ok=False)
+            stop()
             start()
+            cli('list', auth=second, ok=False)
+            cli('info', '--project', shared, auth=publisher)
+            cli('delete', '--project', shared)
             assert status() == 'inherit'
             created = cli('new', '--name', 'server', '--comments', 'on', auth=publisher)['id']
             cli('list', auth=publisher)

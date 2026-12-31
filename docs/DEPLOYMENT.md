@@ -16,6 +16,14 @@ Optionally add `SSS_BASIC_AUTH=user:password`; restrict the environment file to 
 
 With Admin configured, set distinct credentials in `SSS_BASIC_AUTH_WRITE` for publishing to all projects and `SSS_BASIC_AUTH_VIEW` for viewing projects that inherit their view rule. Both are optional. The server rejects either setting without `SSS_BASIC_AUTH`. Before upgrading, review anonymous editing and existing writer passwords against the [access table](../README.md#access-levels).
 
+The server expects a JSON array for `SSS_BASIC_AUTH_WRITE` (also `sss serve --basic_auth_write`). **Breaking change:** replace a single `user:password` with `["user:password"]` before upgrading. For example, in a systemd environment file:
+
+```ini
+SSS_BASIC_AUTH_WRITE='["publisher-a:example-one","publisher-b:example-two"]'
+```
+
+Use a unique username per writer, distinct from Admin and View. Add or remove entries and restart the server to apply changes. An empty array disables all Server Write credentials. Project access rules and content stay unchanged. Each client still sets `SSS_BASIC_AUTH` to its own single `user:password` string. Keep secrets out of shell history and source control.
+
 ## Default Viewing Authentication
 
 Set `SSS_DEFAULT_VIEW_AUTH=none` (or `--default-view-auth none`) to make new projects viewable without credentials when their creation request omits `auth.view`. The product default is `inherit`. Explicit project rules override this default, and existing projects are unchanged. Editing defaults to `inherit`; configure `SSS_BASIC_AUTH` to protect administration and inherited editing. Viewing without credentials still respects the configured network boundary. Use separate credentials for project viewing and server administration, and keep administration credentials out of viewing browsers.
