@@ -144,6 +144,14 @@ If command JSON contains `info` with code `UPDATE_AVAILABLE` or `SERVER_UPDATE_A
 
 Set `SSS_BASIC_AUTH` on the server for Admin. With Admin configured, optionally set `SSS_BASIC_AUTH_WRITE` for Server Write and `SSS_BASIC_AUTH_VIEW` for inherited View. If `SSS_BASIC_AUTH` is unset, creation, global listing, and project settings changes are unauthenticated even if a project has its own password.
 
+The server expects a JSON array for `SSS_BASIC_AUTH_WRITE` (also `sss serve --basic_auth_write`). **Breaking change:** replace a single `user:password` with `["user:password"]` before upgrading. For example, in a systemd environment file:
+
+```ini
+SSS_BASIC_AUTH_WRITE='["publisher-a:example-one","publisher-b:example-two"]'
+```
+
+Use a unique username per writer, distinct from Admin and View. Add or remove entries and restart the server to apply changes. An empty array disables all Server Write credentials. Project access rules and content stay unchanged. Each client still sets `SSS_BASIC_AUTH` to its own single `user:password` string. Keep secrets out of shell history and source control.
+
 Use the deployment's external URL as `--public-url`. Preserve the data directory across restarts. Configure persistent hosting or external network access only when the task calls for it.
 
 The server checks for a stable release at startup and every six hours by default. `SSS_RELEASE_URL` can select a testing or mirror redirect URL; it defaults to `https://github.com/hmirin/sss/releases/latest`. Plain HTTP is allowed only for loopback hosts.

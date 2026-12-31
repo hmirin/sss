@@ -325,6 +325,14 @@ Each level includes the operations below it. Server Write covers **every project
 
 Set `SSS_BASIC_AUTH` on the server for Admin. Optionally set `SSS_BASIC_AUTH_WRITE` for Server Write and `SSS_BASIC_AUTH_VIEW` for View on projects with inherited viewing. Both require Admin to be configured. Use distinct credentials. On the client, pass the chosen credential via `SSS_BASIC_AUTH` or `--basic_auth` at any level.
 
+The server expects a JSON array for `SSS_BASIC_AUTH_WRITE` (also `sss serve --basic_auth_write`). **Breaking change:** replace a single `user:password` with `["user:password"]` before upgrading. For example, in a systemd environment file:
+
+```ini
+SSS_BASIC_AUTH_WRITE='["publisher-a:example-one","publisher-b:example-two"]'
+```
+
+Use a unique username per writer, distinct from Admin and View. Add or remove entries and restart the server to apply changes. An empty array disables all Server Write credentials. Project access rules and content stay unchanged. Each client still sets `SSS_BASIC_AUTH` to its own single `user:password` string. Keep secrets out of shell history and source control.
+
 A server writer can set the name, comments and events at creation. Admin-only fields require Admin even when mixed with other fields or supplied through `--config`. The server rejects the whole request if access is insufficient. Local commands such as `serve`, `update` and `--skill` use local OS permissions.
 
 > [!WARNING]

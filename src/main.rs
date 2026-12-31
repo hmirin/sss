@@ -48,7 +48,7 @@ pub enum Command {
         data_dir: Option<PathBuf>,
         #[arg(long, env = "SSS_PUBLIC_URL")]
         public_url: Option<String>,
-        /// Basic credentials for creating, listing and editing all projects. Requires admin.
+        /// JSON array of username:password strings for Server Write. Requires admin.
         #[arg(
             long = "basic_auth_write",
             env = "SSS_BASIC_AUTH_WRITE",

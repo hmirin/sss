@@ -36,7 +36,7 @@ struct Store {
     root: PathBuf,
     public_url: String,
     admin: Option<StoredRule>,
-    server_write: Option<StoredRule>,
+    writers: Vec<StoredRule>,
     server_view: Option<StoredRule>,
     default_lifetime: Option<i64>,
     default_view_auth: DefaultViewAuth,
@@ -159,7 +159,7 @@ fn open(root: &FsPath, url: &str, credential: Option<&str>) -> Result<Store> {
         root: root.into(),
         public_url: url.trim_end_matches('/').into(),
         admin: server_rule(credential)?,
-        server_write: None,
+        writers: Vec::new(),
         server_view: None,
         default_lifetime: None,
         default_view_auth: DefaultViewAuth::default(),
@@ -264,18 +264,43 @@ fn project(s: &Store, p: &str) -> std::result::Result<Project, ApiError> {
         events: row.10,
     })
 }
-fn server_rule(credential: Option<&str>) -> Result<Option<StoredRule>> {
-    credential
-        .map(|v| {
-            let (u, p) = crate::auth::split(v)?;
-            Rule::Basic {
-                username: u.into(),
-                password: p.into(),
-            }
-            .store()
-        })
-        .transpose()
+fn basic_rule(value: &str) -> Result<StoredRule> {
+    let (username, password) = crate::auth::split(value)?;
+    Rule::Basic {
+        username: username.into(),
+        password: password.into(),
+    }
+    .store()
 }
+
+fn server_rule(credential: Option<&str>) -> Result<Option<StoredRule>> {
+    credential.map(basic_rule).transpose()
+}
+
+fn writer_rules(
+    value: Option<&str>,
+    admin: Option<&str>,
+    viewer: Option<&str>,
+) -> Result<Vec<StoredRule>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let entries: Vec<String> = serde_json::from_str(value).map_err(|_| {
+        anyhow::anyhow!("SSS_BASIC_AUTH_WRITE expects a JSON array of username:password strings")
+    })?;
+    let mut names = BTreeSet::new();
+    for credential in [admin, viewer].into_iter().flatten() {
+        names.insert(crate::auth::split(credential)?.0);
+    }
+    for entry in &entries {
+        let (name, _) = crate::auth::split(entry).context("invalid SSS_BASIC_AUTH_WRITE entry")?;
+        if !names.insert(name) {
+            bail!("SSS_BASIC_AUTH_WRITE requires unique usernames distinct from Admin and View")
+        }
+    }
+    entries.iter().map(|entry| basic_rule(entry)).collect()
+}
+
 enum Permission<'a> {
     Admin,
     ServerWrite,
@@ -298,7 +323,7 @@ fn auth(s: &Store, h: &HeaderMap, permission: Permission<'_>) -> std::result::Re
     if s.admin.as_ref().is_some_and(matches) {
         return Ok(());
     }
-    let server_writer = || s.server_write.as_ref().is_some_and(matches);
+    let server_writer = || s.writers.iter().any(matches);
     let permits = |rule: &StoredRule| match rule {
         StoredRule::None => true,
         StoredRule::Inherit => s.admin.is_none(),
@@ -1505,7 +1530,7 @@ pub async fn serve(
     if credential.is_none() && (server_write.is_some() || server_view.is_some()) {
         bail!("SSS_BASIC_AUTH_WRITE and SSS_BASIC_AUTH_VIEW require SSS_BASIC_AUTH")
     }
-    let writer = server_rule(server_write)?;
+    let writers = writer_rules(server_write, credential, server_view)?;
     let viewer = server_rule(server_view)?;
     if request_timeout.is_zero() {
         bail!("request timeout must be positive")
@@ -1531,7 +1556,7 @@ pub async fn serve(
     fs2::FileExt::try_lock_exclusive(&lock)
         .context("another sss server is using this data directory")?;
     let mut store = open(root, url, credential)?;
-    store.server_write = writer;
+    store.writers = writers;
     store.server_view = viewer;
     store.default_lifetime = crate::expiry::duration(default_expires_in)?;
     store.default_on_expire = default_on_expire;
