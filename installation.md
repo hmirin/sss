@@ -86,7 +86,7 @@ sss update --check
 sss update
 ```
 
-The updater verifies the release's signed checksum manifest and archive before replacing the binary. It refreshes unmodified sss skills in `~/.agents/skills/sss`, `~/.claude/skills/sss`, and `${CODEX_HOME:-~/.codex}/skills/sss`. For a custom location, save `sss --skill` there again after updating. Locally edited skills are preserved and reported.
+The updater verifies the release's signed checksum manifest and archive before replacing the binary. It replaces sss skills in `~/.agents/skills/sss`, `~/.claude/skills/sss`, and `${CODEX_HOME:-~/.codex}/skills/sss`. For a custom location, save `sss --skill` there again after updating. If an installed skill matches neither the previous nor the new version, its content is saved under `${XDG_CACHE_HOME:-~/.cache}/sss/skill-backups` first, and `skills_backed_up` in the output pairs each skill with its backup. Keep your own notes outside `SKILL.md`, for example in `AGENTS.md` or `CLAUDE.md`.
 
 Private release downloads require `GH_TOKEN` with access to the repository. Updating the binary does not restart a running server.
 
