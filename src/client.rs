@@ -180,7 +180,34 @@ fn event_items(response: &Value) -> Result<&[Value]> {
         .context("server returned an invalid events response")
 }
 
-async fn poll_events<F, Fut>(wait: Duration, mut fetch: F) -> Result<Value>
+fn has_events(response: &Value) -> Result<bool> {
+    Ok(!event_items(response)?.is_empty())
+}
+
+fn comment_threads(response: &Value) -> Result<&Vec<Value>> {
+    response
+        .get("comments")
+        .and_then(Value::as_array)
+        .context("server returned an invalid comments response")
+}
+
+fn awaits_publisher(thread: &Value) -> bool {
+    let latest = thread["replies"]
+        .as_array()
+        .and_then(|replies| replies.last())
+        .unwrap_or(thread);
+    latest["author"]["publisher"] != json!(true)
+}
+
+fn has_comments_awaiting_publisher(response: &Value) -> Result<bool> {
+    Ok(comment_threads(response)?.iter().any(awaits_publisher))
+}
+
+async fn poll_until<F, Fut>(
+    wait: Duration,
+    ready: fn(&Value) -> Result<bool>,
+    mut fetch: F,
+) -> Result<Value>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<Value>>,
@@ -192,10 +219,10 @@ where
         .context("wait duration is too large")?;
     let mut response = timeout_at(deadline, fetch())
         .await
-        .context("event request did not complete before the --wait deadline")??;
+        .context("request did not complete before the --wait deadline")??;
     let remaining = deadline.saturating_duration_since(Instant::now());
     let interval = (remaining / 2).clamp(Duration::from_millis(1), Duration::from_secs(1));
-    while event_items(&response)?.is_empty() {
+    while !ready(&response)? {
         sleep_until((Instant::now() + interval).min(deadline)).await;
         if Instant::now() >= deadline {
             break;
@@ -472,20 +499,39 @@ pub async fn run(cli: &Cli) -> Result<()> {
                 )
                 .await?
         }
-        Command::Comments { action, status } => {
+        Command::Comments {
+            action,
+            status,
+            wait,
+        } => {
             let project = p()?;
             match action {
                 None => {
-                    let suffix = status
-                        .map(|value| format!("?status={}", value.as_str()))
-                        .unwrap_or_default();
-                    client
-                        .call(
-                            Method::GET,
-                            &format!("/api/projects/{project}/comments{suffix}"),
-                            None,
-                        )
-                        .await?
+                    let path = format!("/api/projects/{project}/comments");
+                    match wait {
+                        Some(duration) => {
+                            let mut response =
+                                poll_until(*duration, has_comments_awaiting_publisher, || {
+                                    client.call(Method::GET, &path, None)
+                                })
+                                .await?;
+                            let awaiting: Vec<_> = comment_threads(&response)?
+                                .iter()
+                                .filter(|thread| awaits_publisher(thread))
+                                .cloned()
+                                .collect();
+                            response["comments"] = json!(awaiting);
+                            response
+                        }
+                        None => {
+                            let suffix = status
+                                .map(|value| format!("?status={}", value.as_str()))
+                                .unwrap_or_default();
+                            client
+                                .call(Method::GET, &format!("{path}{suffix}"), None)
+                                .await?
+                        }
+                    }
                 }
                 Some(CommentAction::Reply {
                     number,
@@ -553,7 +599,10 @@ pub async fn run(cli: &Cli) -> Result<()> {
             let path = format!("/api/projects/{}/events?after={after}", p()?);
             let mut response = match wait {
                 Some(duration) => {
-                    poll_events(*duration, || client.call(Method::GET, &path, None)).await?
+                    poll_until(*duration, has_events, || {
+                        client.call(Method::GET, &path, None)
+                    })
+                    .await?
                 }
                 None => client.call(Method::GET, &path, None).await?,
             };
@@ -896,7 +945,7 @@ mod tests {
     async fn event_poll_returns_first_nonempty_response() {
         let calls = Rc::new(Cell::new(0));
         let calls_in_fetch = Rc::clone(&calls);
-        let response = poll_events(Duration::from_millis(800), move || {
+        let response = poll_until(Duration::from_millis(800), has_events, move || {
             let call = calls_in_fetch.get();
             calls_in_fetch.set(call + 1);
             async move {
@@ -918,7 +967,7 @@ mod tests {
     async fn event_poll_returns_unchanged_cursor_when_idle() {
         let calls = Rc::new(Cell::new(0));
         let calls_in_fetch = Rc::clone(&calls);
-        let response = poll_events(Duration::from_millis(80), move || {
+        let response = poll_until(Duration::from_millis(80), has_events, move || {
             calls_in_fetch.set(calls_in_fetch.get() + 1);
             async { Ok(json!({"events": [], "next": 9})) }
         })
@@ -933,7 +982,7 @@ mod tests {
     async fn event_poll_keeps_last_empty_response_if_later_poll_hits_deadline() {
         let calls = Rc::new(Cell::new(0));
         let calls_in_fetch = Rc::clone(&calls);
-        let response = poll_events(Duration::from_millis(500), move || {
+        let response = poll_until(Duration::from_millis(500), has_events, move || {
             let call = calls_in_fetch.get();
             calls_in_fetch.set(call + 1);
             async move {
@@ -956,7 +1005,7 @@ mod tests {
     async fn event_poll_reports_a_slow_upstream_without_repolling() {
         let calls = Rc::new(Cell::new(0));
         let calls_in_fetch = Rc::clone(&calls);
-        let result = poll_events(Duration::from_millis(80), move || {
+        let result = poll_until(Duration::from_millis(80), has_events, move || {
             calls_in_fetch.set(calls_in_fetch.get() + 1);
             async {
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -966,6 +1015,20 @@ mod tests {
         .await;
         assert!(result.unwrap_err().to_string().contains("did not complete"));
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn thread_awaits_publisher_when_viewer_spoke_last() {
+        let viewer = json!({"author": {"publisher": false}});
+        let publisher = json!({"author": {"publisher": true}});
+        for (replies, expected) in [
+            (json!([]), true),
+            (json!([publisher]), false),
+            (json!([publisher, viewer]), true),
+        ] {
+            let thread = json!({"author": {"publisher": false}, "replies": replies});
+            assert_eq!(awaits_publisher(&thread), expected, "{thread}");
+        }
     }
 
     #[test]
