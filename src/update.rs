@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use attestation_verify::{Bundle, GithubPolicy, RepositoryIdentity, Verifier};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     fs,
@@ -96,11 +96,13 @@ pub async fn run(check: bool) -> Result<()> {
     }
     let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
     if check || version <= current {
-        println!(
-            "{}",
-            json!({"updated":false,"update_available":version>current,"current_version":current.to_string(),"latest_version":version.to_string()})
-        );
-        return Ok(());
+        let output = json!({"updated":false,"update_available":version>current,"current_version":current.to_string(),"latest_version":version.to_string()});
+        if check {
+            println!("{output}");
+            return Ok(());
+        }
+        let skills = SkillRefresh::prepare(skill_paths(), SKILL, &skill_backups()?)?.commit();
+        return print_with_skills(output, &skills);
     }
     let target = target()?;
     let manifest_name = format!("sss-{}-checksums.txt", release.tag_name);
@@ -120,7 +122,7 @@ pub async fn run(check: bool) -> Result<()> {
         .await?;
     let binary = verified_binary(&archive, &digest)?;
     let exe = std::env::current_exe()?.canonicalize()?;
-    install_binary(&binary, &version, &exe, skill_paths())?;
+    install_binary(&binary, &version, &exe, skill_paths(), &skill_backups()?)?;
     Ok(())
 }
 fn install_binary(
@@ -128,6 +130,7 @@ fn install_binary(
     version: &semver::Version,
     exe: &Path,
     skills: Vec<PathBuf>,
+    backups: &Path,
 ) -> Result<()> {
     let parent = exe.parent().context("executable has no parent")?;
     let lock = fs::OpenOptions::new()
@@ -164,42 +167,100 @@ fn install_binary(
     if !skill.starts_with("---\n") || !skill.lines().any(|l| l == "name: sss") {
         bail!("release skill is malformed")
     }
-    // Prepare writes before replacing the running executable. Modified skills remain untouched.
-    let mut prepared = Vec::new();
-    let mut preserved = Vec::new();
-    for path in skills {
-        if !path.exists() {
-            continue;
-        }
-        if fs::read_to_string(&path)? != SKILL {
-            preserved.push(path);
-            continue;
-        }
-        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-        file.write_all(skill.as_bytes())?;
-        file.as_file().sync_all()?;
-        prepared.push((path, file));
-    }
+    // Back up and stage skills before replacing the running executable, so a failure changes neither.
+    let refresh = SkillRefresh::prepare(skills, &skill, backups)?;
     candidate
         .persist(exe)
         .map_err(|e| e.error)
         .context("could not replace sss binary")?;
-    let mut refreshed = Vec::new();
-    let mut failed = Vec::new();
-    for (path, file) in prepared {
-        match file.persist(&path) {
-            Ok(_) => refreshed.push(path),
-            Err(_) => failed.push(path),
+    let skills = refresh.commit();
+    print_with_skills(
+        json!({"updated":true,"previous_version":current,"version":version.to_string(),"binary":exe,"attestation_verified":true,"server_restart_required":true}),
+        &skills,
+    )
+}
+#[derive(Serialize)]
+struct SkillBackup {
+    skill: PathBuf,
+    backup: PathBuf,
+}
+#[derive(Default, Serialize)]
+struct SkillReport {
+    skills_updated: Vec<PathBuf>,
+    skills_backed_up: Vec<SkillBackup>,
+    skills_failed: Vec<PathBuf>,
+}
+struct SkillRefresh {
+    staged: Vec<(PathBuf, PathBuf, tempfile::NamedTempFile)>,
+    backed_up: Vec<SkillBackup>,
+}
+impl SkillRefresh {
+    fn prepare(paths: Vec<PathBuf>, skill: &str, backups: &Path) -> Result<Self> {
+        let mut staged = Vec::new();
+        let mut backed_up = Vec::new();
+        for path in paths {
+            if !path.exists() {
+                continue;
+            }
+            let installed = fs::read(&path)?;
+            if installed == skill.as_bytes() {
+                continue;
+            }
+            if installed != SKILL.as_bytes() {
+                backed_up.push(SkillBackup {
+                    backup: back_up(&installed, backups)?,
+                    skill: path.clone(),
+                });
+            }
+            // Persisting over a symlink would replace the link instead of the shared file.
+            let target = path.canonicalize()?;
+            let mut file = tempfile::NamedTempFile::new_in(target.parent().unwrap())?;
+            file.write_all(skill.as_bytes())?;
+            file.as_file().sync_all()?;
+            staged.push((path, target, file));
         }
+        Ok(Self { staged, backed_up })
     }
-    println!(
-        "{}",
-        json!({"updated":true,"previous_version":current,"version":version.to_string(),"binary":exe,"attestation_verified":true,"skills_updated":refreshed,"skills_preserved":preserved,"skills_failed":failed,"server_restart_required":true})
-    );
-    if !failed.is_empty() {
-        bail!(
-            "binary updated; some skills could not be refreshed; regenerate them with sss --skill"
-        )
+    fn commit(self) -> SkillReport {
+        let mut report = SkillReport {
+            skills_backed_up: self.backed_up,
+            ..Default::default()
+        };
+        for (path, target, file) in self.staged {
+            match file.persist(&target) {
+                Ok(_) => report.skills_updated.push(path),
+                Err(_) => report.skills_failed.push(path),
+            }
+        }
+        report
+    }
+}
+fn back_up(content: &[u8], backups: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(backups)?;
+    let backup = backups.join(format!("SKILL-{}.md", &crate::hash(content)[..16]));
+    let mut file = tempfile::NamedTempFile::new_in(backups)?;
+    file.write_all(content)?;
+    file.as_file().sync_all()?;
+    file.persist(&backup)
+        .map_err(|e| e.error)
+        .context("could not back up the installed skill")?;
+    Ok(backup)
+}
+fn print_with_skills(mut output: serde_json::Value, skills: &SkillReport) -> Result<()> {
+    let serde_json::Value::Object(report) = serde_json::to_value(skills)? else {
+        unreachable!()
+    };
+    output.as_object_mut().unwrap().extend(report);
+    println!("{output}");
+    for SkillBackup { skill, backup } in &skills.skills_backed_up {
+        eprintln!(
+            "sss: replaced {}; previous content saved to {}",
+            skill.display(),
+            backup.display()
+        );
+    }
+    if !skills.skills_failed.is_empty() {
+        bail!("some skills could not be refreshed; regenerate them with sss --skill")
     }
     Ok(())
 }
@@ -221,6 +282,11 @@ fn retry_text_busy<T>(mut operation: impl FnMut() -> std::io::Result<T>) -> std:
         }
     }
     unreachable!()
+}
+fn skill_backups() -> Result<PathBuf> {
+    Ok(crate::notices::cache_root()
+        .context("HOME or XDG_CACHE_HOME is required to back up skills")?
+        .join("skill-backups"))
 }
 fn skill_paths() -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
@@ -397,7 +463,7 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    fn replacement_refreshes_only_unmodified_skills() {
+    fn replacement_updates_every_skill_and_backs_up_other_content() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("sss");
         fs::write(&exe, b"old binary").unwrap();
@@ -405,16 +471,52 @@ mod tests {
         fs::write(&skill, SKILL).unwrap();
         let custom = dir.path().join("custom.md");
         fs::write(&custom, "custom skill").unwrap();
+        let link = dir.path().join("link.md");
+        std::os::unix::fs::symlink(&custom, &link).unwrap();
+        let missing = dir.path().join("missing.md");
+        let backups = dir.path().join("backups");
         let script=b"#!/bin/sh\ncase \"$1\" in\n--version) echo 'sss 9.0.0';;\n--skill) printf '%s\\n' '---' 'name: sss' 'description: Updated skill' '---';;\nesac\n";
         install_binary(
             script,
             &semver::Version::parse("9.0.0").unwrap(),
             &exe,
-            vec![skill.clone(), custom.clone()],
+            vec![skill.clone(), custom.clone(), link.clone(), missing.clone()],
+            &backups,
         )
         .unwrap();
         assert_eq!(fs::read(&exe).unwrap(), script);
         assert!(fs::read_to_string(skill).unwrap().contains("Updated skill"));
+        assert!(fs::read_to_string(custom)
+            .unwrap()
+            .contains("Updated skill"));
+        assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+        assert!(!missing.exists());
+        let saved: Vec<_> = fs::read_dir(backups)
+            .unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(saved, ["custom skill"]);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn failed_backup_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("sss");
+        fs::write(&exe, b"old binary").unwrap();
+        let custom = dir.path().join("custom.md");
+        fs::write(&custom, "custom skill").unwrap();
+        let blocked = dir.path().join("blocked");
+        fs::write(&blocked, "not a directory").unwrap();
+        let script = b"#!/bin/sh\ncase \"$1\" in\n--version) echo 'sss 9.0.0';;\n--skill) printf '%s\\n' '---' 'name: sss' '---';;\nesac\n";
+        assert!(install_binary(
+            script,
+            &semver::Version::parse("9.0.0").unwrap(),
+            &exe,
+            vec![custom.clone()],
+            &blocked,
+        )
+        .is_err());
+        assert_eq!(fs::read(exe).unwrap(), b"old binary");
         assert_eq!(fs::read_to_string(custom).unwrap(), "custom skill");
     }
     #[cfg(unix)]
@@ -428,7 +530,8 @@ mod tests {
             script,
             &semver::Version::parse("9.0.0").unwrap(),
             &exe,
-            vec![]
+            vec![],
+            &dir.path().join("backups"),
         )
         .is_err());
         assert_eq!(fs::read(exe).unwrap(), b"old binary");

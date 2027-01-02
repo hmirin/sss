@@ -135,11 +135,15 @@ pub fn now_unix_seconds() -> i64 {
         .unwrap_or(i64::MAX)
 }
 
-pub fn cache_path() -> Option<PathBuf> {
+pub fn cache_root() -> Option<PathBuf> {
     let root = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
-    Some(root.join("sss").join("update-check.json"))
+    Some(root.join("sss"))
+}
+
+pub fn cache_path() -> Option<PathBuf> {
+    Some(cache_root()?.join("update-check.json"))
 }
 
 pub fn parse_stable_version(value: &str) -> Option<Version> {

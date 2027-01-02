@@ -137,7 +137,7 @@ sss update
 
 `--skill` prints the bundled skill and requires no server. `update` fetches the latest stable GitHub release for the current target, verifies its attested checksum manifest and archive, checks the new executable, and atomically replaces the binary. It does not execute a downloaded installer script.
 
-Unmodified registered sss skills under `~/.agents`, `~/.claude`, and `CODEX_HOME` (default `~/.codex`) are refreshed from the new binary. Modified skills are preserved and reported. Custom paths require manual refresh. `--check` makes no local changes. `GH_TOKEN` is supported for private GitHub release access and is distinct from server Basic authentication.
+Registered sss skills under `~/.agents`, `~/.claude`, and `CODEX_HOME` (default `~/.codex`) are always replaced with the version from the binary, even when the binary is already current. If an installed skill matches neither the previous nor the new version, its content is saved under `${XDG_CACHE_HOME:-~/.cache}/sss/skill-backups` first, and `skills_backed_up` in the output pairs each skill with its backup. Custom paths require manual refresh. `--check` makes no local changes. `GH_TOKEN` is supported for private GitHub release access and is distinct from server Basic authentication.
 
 A server already running continues to use its old executable until restarted. Signature, download, extraction, or candidate verification failures leave the installed binary unchanged. Skill replacement failures after a binary update are reported separately.
 

@@ -126,7 +126,7 @@ Listing requires Server Write. Project Write can close and resume. Only Admin ca
 
 ## Update
 
-When asked to update sss, run `sss update`. Use `sss update --check` for a read-only check. The updater verifies the signed release and replaces the binary, then refreshes registered, unmodified skills. It reports modified skills that it preserved. Read the new `sss --skill` output after updating. A running server requires a separate restart to use the new binary.
+When asked to update sss, run `sss update`. Use `sss update --check` for a read-only check. The updater verifies the signed release and replaces the binary, then replaces registered skills with the matching version, even when the binary is already current. If the output lists `skills_backed_up`, tell the user which skill was replaced and where its previous content was saved. Read the new `sss --skill` output after updating. A running server requires a separate restart to use the new binary.
 
 If command JSON contains `info` with code `UPDATE_AVAILABLE` or `SERVER_UPDATE_AVAILABLE`, show the current and latest versions and ask the user before updating. Never update automatically. Set `SSS_NO_UPDATE_NOTICE=1` to suppress CLI update notices.
 
